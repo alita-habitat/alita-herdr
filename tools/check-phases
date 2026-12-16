@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+state=$(mktemp -d "${TMPDIR:-/tmp}/herdr-check-state.XXXXXXXX")
+trap 'rm -rf "$state"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$state/tmp"
+export HERDR_TEST_STATE_DIRECTORY="$state"
+export TMPDIR="$state/tmp"
+export HERDR_TEST_OFFLINE=1
+unset MAKEFLAGS MFLAGS GNUMAKEFLAGS MAKEFILES
+unset ALITA_FILE_TREE_SRC HERDR_TEST_EMACS_CONFIG HERDR_TEST_INSTALL_DOC
+unset HERDR_GUI_ACCEPTANCE HERDR_TEST_SELECTOR HERDR_TEST_REQUIRED_COUNT EMACSLOADPATH
+
+emacs=$1
+shift
+"$(dirname "$0")/check-emacs" "$emacs"
+
+for phase in contract-check compile test; do
+    if HERDR_TEST_PROFILE=check "$@" -j1 "$phase"; then
+        printf 'PASS %s\n' "$phase"
+    else
+        printf 'FAIL %s\n' "$phase" >&2
+        exit 1
+    fi
+done

@@ -1,0 +1,11 @@
+*.elc
+.temp/
+.tmp/
+evidence/
+acceptance/
+test-results/
+*.log
+
+# Keep small acceptance probes and logs in the project archive.
+!开发档案/**/evidence/
+!开发档案/**/evidence/**

@@ -1,0 +1,94 @@
+name: Herdr Emacs
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Herdr Emacs ${{ matrix.suite }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        suite: [check, real-core, real-tty]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check PR diff whitespace
+        if: github.event_name == 'pull_request' && matrix.suite == 'check'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          baseline=$(git merge-base "$PR_BASE" "$PR_HEAD")
+          printf 'Checking PR diff %s..%s (base %s)\n' "$baseline" "$PR_HEAD" "$PR_BASE"
+          git diff --check "$baseline" "$PR_HEAD"
+      - name: Read the Emacs version from Package-Requires
+        id: package
+        run: |
+          version=$(sed -nE 's/^;; Package-Requires: .*\(emacs "([0-9]+\.[0-9]+)"\).*/\1/p' src/herdr-emacs.el)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "HERDR_TEST_CACHE_ROOT=$RUNNER_TEMP/herdr-ghostel" >> "$GITHUB_ENV"
+          echo "HERDR_TEST_STATE_DIRECTORY=$RUNNER_TEMP/herdr-state" >> "$GITHUB_ENV"
+      - uses: purcell/setup-emacs@bdc64dc730ae1fcba200bfd52cb1b4cf6159cbe5 # v8.0
+        with:
+          version: ${{ steps.package.outputs.version }}
+      - name: Check installed Emacs
+        run: |
+          emacs -Q --batch --eval '(progn (message "%s on %s" emacs-version system-type) (unless (equal emacs-version "${{ steps.package.outputs.version }}") (kill-emacs 1)))'
+      - uses: actions/cache@v5
+        if: matrix.suite != 'real-tty'
+        with:
+          path: ${{ runner.temp }}/herdr-ghostel
+          key: ghostel-${{ runner.os }}-${{ runner.arch }}-emacs-${{ steps.package.outputs.version }}-${{ hashFiles('test/fixtures/prepare-ghostel.el') }}
+      - name: Install the Core used for acceptance
+        if: matrix.suite == 'real-core'
+        env:
+          HC_VERSION: '0.1.23'
+          HC_INSTALL_DIR: ${{ runner.temp }}/herdr-core-bin
+        run: |
+          curl -fsSL https://releases.herdr.dev/core/install.sh -o "$RUNNER_TEMP/hc-install.sh"
+          sh "$RUNNER_TEMP/hc-install.sh"
+          test "$("$HC_INSTALL_DIR/hc" --version)" = "hc $HC_VERSION"
+          echo "$HC_INSTALL_DIR" >> "$GITHUB_PATH"
+      - name: Prepare Ghostel
+        if: matrix.suite != 'real-tty'
+        run: make prepare-check
+      - name: Check gate regressions
+        if: matrix.suite == 'check'
+        run: sh test/fixtures/check-gates.sh
+      - if: matrix.suite == 'check'
+        run: make check
+      - if: matrix.suite == 'real-core'
+        run: HERDR_TEST_OFFLINE=1 make real-core
+      - uses: actions/checkout@v6
+        if: matrix.suite == 'real-tty'
+        with:
+          repository: alita-habitat/alita-file-tree
+          ref: 84e2ef3e7ee1819d7d0c301fbe8efbcfe3ebb063
+          path: .tmp/alita-file-tree
+          persist-credentials: false
+      - if: matrix.suite == 'real-tty'
+        run: |
+          if ! command -v expect; then
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              sudo apt-get update && sudo apt-get install -y expect
+            else
+              brew install expect
+            fi
+          fi
+          make file-tree-integration real-tty ALITA_FILE_TREE_SRC="$GITHUB_WORKSPACE/.tmp/alita-file-tree/src"

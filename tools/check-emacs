@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+emacs=$1
+if ! version=$("$emacs" -Q --batch --eval '(princ emacs-version)') ||
+   ! printf '%s\n' "$version" | LC_ALL=C awk '
+       NR == 1 && /^[0-9]+\.[0-9]+(\.[0-9]+)*$/ { valid = 1 }
+       END { exit !(NR == 1 && valid) }
+   '; then
+    printf 'FAIL Emacs: %s did not report a valid version in batch mode\n' "$emacs" >&2
+    exit 1
+fi
+printf 'Emacs %s (%s)\n' "$version" "$emacs"

@@ -1,0 +1,59 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+root=$(git rev-parse --show-toplevel)
+if [ "$root" != "$(pwd -P)" ]; then
+    echo "Run this installer from the Herdr Emacs repository" >&2
+    exit 1
+fi
+if git config --get core.hooksPath >/dev/null; then
+    echo "Existing core.hooksPath preserved. Chain tools/pre-commit explicitly." >&2
+    exit 1
+fi
+
+hooks=$(git rev-parse --path-format=absolute --git-path hooks)
+hook=$hooks/pre-commit
+command -v python3 >/dev/null
+mkdir -p "$hooks"
+# Serialize installers and stage the replacement on the same filesystem.
+staging=$hooks/.herdr-pre-commit-install
+if ! mkdir "$staging"; then
+    printf 'Could not lock the Herdr hook installer at %s\n' "$staging" >&2
+    exit 1
+fi
+trap 'rm -f "$staging/pre-commit"; rmdir "$staging"' EXIT
+trap 'exit 1' HUP INT TERM
+
+hook_digest() {
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+cp tools/pre-commit "$staging/pre-commit"
+chmod 700 "$staging/pre-commit"
+
+if [ -e "$hook" ] || [ -L "$hook" ]; then
+    if [ ! -L "$hook" ] && [ -f "$hook" ]; then
+        if cmp -s "$staging/pre-commit" "$hook" && [ -x "$hook" ]; then
+            printf 'Herdr pre-commit is already enabled at %s\n' "$hook"
+            exit 0
+        fi
+        digest=$(hook_digest "$hook")
+        # Keep exact digests of released installer copies here when the hook changes.
+        case "$digest" in
+            615210db03bc809305abac4c7589cb4c7f15c0ac4aa9e5119ead5b03e49e67cc)
+                if [ ! -L "$hook" ] && [ -f "$hook" ] && [ "$(hook_digest "$hook")" = "$digest" ]; then
+                    python3 -c 'import os, sys; os.replace(*sys.argv[1:])' \
+                        "$staging/pre-commit" "$hook"
+                    printf 'Updated Herdr pre-commit at %s\n' "$hook"
+                    exit 0
+                fi
+                ;;
+        esac
+    fi
+    printf 'Existing hook preserved at %s. Chain tools/pre-commit explicitly.\n' "$hook" >&2
+    exit 1
+fi
+
+# Linking publishes the complete script without clobbering a concurrent install.
+ln "$staging/pre-commit" "$hooks"
+printf 'Enabled Herdr pre-commit at %s\n' "$hook"

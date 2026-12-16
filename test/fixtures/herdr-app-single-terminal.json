@@ -1,0 +1,31 @@
+{
+  "spaces": [
+    {
+      "id": "space-main",
+      "name": "Herdr",
+      "folder": "/tmp/herdr",
+      "tabs": [
+        {
+          "id": "tab-main",
+          "name": "main",
+          "root": {
+            "id": "tab-main",
+            "type": "row",
+            "children": [
+              {
+                "id": "pane-main",
+                "type": "block",
+                "size": {
+                  "weight": 1
+                },
+                "content": {
+                  "terminal": "t1"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

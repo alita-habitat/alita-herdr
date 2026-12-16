@@ -1,0 +1,32 @@
+{
+  "spaces": [
+    {
+      "id": "space-mod",
+      "name": "mods",
+      "folder": "/mods",
+      "tabs": [
+        {
+          "id": "tab-mod",
+          "name": "notes",
+          "root": {
+            "id": "tab-mod",
+            "type": "row",
+            "children": [
+              {
+                "id": "pane-mod",
+                "type": "block",
+                "content": {
+                  "mod": "notes",
+                  "props": {
+                    "terminal": "not-a-reference",
+                    "theme": "dark"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

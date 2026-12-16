@@ -1,0 +1,47 @@
+{
+  "document_future": {
+    "revision": 3
+  },
+  "spaces": [
+    {
+      "id": "space-unknown",
+      "name": "unknown",
+      "folder": "/unknown",
+      "future_space_field": {
+        "enabled": true,
+        "revision": 7
+      },
+      "tabs": [
+        {
+          "id": "tab-unknown",
+          "name": "main",
+          "future_tab_field": [
+            "keep",
+            1
+          ],
+          "root": {
+            "id": "tab-unknown",
+            "type": "row",
+            "future_node_field": "keep",
+            "children": [
+              {
+                "id": "pane-unknown",
+                "type": "block",
+                "size": {
+                  "weight": 1
+                },
+                "future_pane_field": {
+                  "x": 1
+                },
+                "content": {
+                  "terminal": "t1",
+                  "future_content_field": true
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

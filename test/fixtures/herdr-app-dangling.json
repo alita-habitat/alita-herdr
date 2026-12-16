@@ -1,0 +1,28 @@
+{
+  "spaces": [
+    {
+      "id": "space-dangling",
+      "name": "dangling",
+      "folder": "/dangling",
+      "tabs": [
+        {
+          "id": "tab-dangling",
+          "name": "missing",
+          "root": {
+            "id": "tab-dangling",
+            "type": "row",
+            "children": [
+              {
+                "id": "pane-missing",
+                "type": "block",
+                "content": {
+                  "terminal": "t404"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

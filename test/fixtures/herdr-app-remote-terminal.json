@@ -1,0 +1,28 @@
+{
+  "spaces": [
+    {
+      "id": "space-remote",
+      "name": "remote",
+      "folder": "/remote",
+      "tabs": [
+        {
+          "id": "tab-remote",
+          "name": "remote-work",
+          "root": {
+            "id": "tab-remote",
+            "type": "row",
+            "children": [
+              {
+                "id": "pane-remote",
+                "type": "block",
+                "content": {
+                  "terminal": "t7"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "description": "Recorded M2 Session event-channel frames replayed through the real Transport frame decoder and Runtime drain.",
+  "initial_subscribe_result": {
+    "channel": 7,
+    "seq": 10,
+    "terminals": [
+      {
+        "address": "t1",
+        "created_ms": 1000,
+        "identity": "recorded-ghostty 1.0",
+        "state": "live",
+        "pid": 4242,
+        "cwd": "/tmp/recorded-initial",
+        "title": "recorded initial"
+      }
+    ]
+  },
+  "machine_list_result": {
+    "terminals": [],
+    "hidden_finished": 0,
+    "machines": []
+  },
+  "resubscribe_results": [
+    {
+      "channel": 8,
+      "seq": 20,
+      "terminals": [
+        {
+          "address": "t1",
+          "created_ms": 1000,
+          "identity": "recorded-ghostty 1.0",
+          "state": "live",
+          "pid": 4242,
+          "cwd": "/tmp/recorded-resync",
+          "title": "recorded resync"
+        }
+      ]
+    }
+  ],
+  "recorded_channel_frames": [
+    {
+      "channel": 7,
+      "kind": 0,
+      "payload": "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":11,\"type\":\"future-terminal-event\",\"terminal\":\"t1\",\"data\":{\"future_fact\":\"must-not-be-guessed\"}}}\n"
+    },
+    {
+      "channel": 8,
+      "kind": 0,
+      "payload": "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":21,\"type\":\"title\",\"terminal\":\"t1\",\"data\":{\"title\":\"delivered after resync\"}}}\n"
+    }
+  ],
+  "malformed_recorded_frame": {
+    "channel": 7,
+    "kind": 0,
+    "payload": "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":12,\n"
+  }
+}

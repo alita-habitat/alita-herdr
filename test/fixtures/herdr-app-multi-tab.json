@@ -1,0 +1,52 @@
+{
+  "spaces": [
+    {
+      "id": "space-work",
+      "name": "work",
+      "folder": "/work",
+      "tabs": [
+        {
+          "id": "tab-one",
+          "name": "one",
+          "root": {
+            "id": "tab-one",
+            "type": "row",
+            "children": [
+              {
+                "id": "pane-one",
+                "type": "block",
+                "content": {
+                  "terminal": "t1"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "tab-two",
+          "name": "two",
+          "root": {
+            "id": "tab-two",
+            "type": "column",
+            "children": [
+              {
+                "id": "pane-two",
+                "type": "block",
+                "content": {
+                  "terminal": "t2"
+                }
+              },
+              {
+                "id": "pane-three",
+                "type": "block",
+                "content": {
+                  "terminal": "t3"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
