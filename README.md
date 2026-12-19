@@ -93,7 +93,7 @@ Emacs 31.1，源码加载，GC 参数 `(800000 1.0)`，Frame 80×24，三个窗�
 
 同一订阅收到 `missed` 替换快照时，Session 在发布快照前作废此前的文档读取，再向可达的机器重新读取。每个机器和文档名组合只接受最新一次读取的结果。强制补读即使未能发出，旧请求的成功或失败也不会改变文档状态或解除 stale。其他文档的独立读取和在途 CAS 写入不受单槽补读影响。
 
-**跨 Core 恢复限制**　`hc schema` 将 Core ID 定义为永久随机标识，清空状态时才重置。公开契约未说明同一 Session 能否自动切换到另一个 Core。重连握手若返回与已有身份不同的非空 ID，前端会在订阅前拒绝这次恢复，保留缓存和 stale，并在 `*Messages*` 报告 `Core identity changed` 和两个 ID。若确认要使用新 Core，请停止 Herdr Emacs 后重新启动，建立新的 Session。
+**跨 Core 恢复限制**　`hc schema` 将 Core ID 定义为永久随机标识，清空状态时才重置。公开契约未说明同一 Session 能否自动切换到另一个 Core。已有 Session 再次启动或重连时，若 HELLO 返回与原身份不同的非空 ID，Transport 会在进入 `connected` 前拒绝连接。公开命令、握手期间重入的回调和自动重试都无法向该连接发送业务 RPC。前端保留缓存和 stale，报告 `Core identity changed` 和两个 ID。自动重试遇到原 Core 时可以正常恢复。若确认要使用新 Core，请停止 Herdr Emacs 后重新启动，建立新的 Session。
 
 文档 CAS 与订阅事件序号分开校验。`hc schema` 说明未写过的文档版本为 0，删除值仍保留版本。对同一文档，前端沿用已有的版本下限。若读回版本低于已缓存版本或发出请求时已知的通知版本，Session 报告版本回退并停止本次补读。恢复期间发生版本回退、读取或解析失败时，侧栏保留 stale，`*Messages*` 记录失败原因。
 
