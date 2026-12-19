@@ -135,6 +135,32 @@
                                                 :pane-id))))))
         (herdr-app-stop)))))
 
+(ert-deftest herdr-test-sidebar-done-survives-title ()
+  "Same-turn completion stays visible across titles until seen."
+  (dolist (herdr-layout-side-window-width '(40 22))
+    (save-window-excursion
+      (let ((app (herdr-app-start 'sidebar 'sidebar)))
+        (unwind-protect
+            (cl-labels ((check (title face)
+                          (with-current-buffer herdr-layout-side-window-agents-buffer-name
+                            (goto-char (point-min))
+                            (should (search-forward title nil t))
+                            (should (memq face (flatten-tree
+                                                (get-text-property
+                                                 (+ 2 (line-beginning-position)) 'face))))
+                            (should (eq (and (string-match-p "Done" (buffer-string)) t)
+                                        (and (> herdr-layout-side-window-width 22)
+                                             (eq face 'herdr-layout-side-window-done-face)))))))
+              (herdr-test-sidebar-start app)
+              (herdr-test-sidebar-send app 2 'status "Initial" "idle")
+              (check "Initial" 'herdr-layout-side-window-done-face)
+              (herdr-test-sidebar-send app 3 'title "Final" "idle")
+              (check "Final" 'herdr-layout-side-window-done-face)
+              (herdr-layout-side-window--mark-agent-seen
+               (herdr-session-terminal-key "core" "t1") 1)
+              (check "Final" 'herdr-layout-side-window-idle-face))
+          (herdr-app-stop))))))
+
 (ert-deftest herdr-test-sidebar-error-visible-in-waiting-group ()
   "A blocked Agent that fails stays in Waiting and visibly reports Error."
   (dolist (herdr-layout-side-window-width '(40 22))

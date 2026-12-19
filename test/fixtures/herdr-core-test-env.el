@@ -48,18 +48,20 @@
             (plist-get (herdr-layout-pane-host-window-terminal-key window) :address))
           (herdr-layout-pane-host-windows)))
 
-(defun herdr-core-test-start-pulses (app main)
-  "Start continuous numbered output on APP's MAIN terminal."
+(defun herdr-core-test-start-pulses (app main &optional mark-live)
+  "Start continuous numbered output on APP's MAIN terminal.
+MARK-LIVE prefixes each live pulse with a nonprinting NUL."
   (herdr-app-send-terminal-input
-   app main (format "stty -echo; %s %s echo; stty echo\r"
+   app main (format "stty -echo; %s %s echo%s; stty echo\r"
                     (shell-quote-argument (executable-find "python3"))
-                    (shell-quote-argument herdr-refresh-source))
+                    (shell-quote-argument herdr-refresh-source)
+                    (if mark-live " mark-live" ""))
    'user))
 
 (defun herdr-core-test-check-pulse-feed (before after)
   "Verify main Engine bytes BEFORE loss and AFTER reattach, if any.
-The probe prints plain lines.  Core restores a screen with cursor escapes
-after the last painted number.  Only that screen may overlap BEFORE."
+Return the probe total.  Only the first paint may overlap BEFORE.
+The first marked live pulse ends the paint regardless of cursor encoding."
   (cl-labels ((numbers (text)
                 (let ((pos 0) result)
                   (while (string-match "pulse\\([0-9]+\\)" text pos)
@@ -75,17 +77,19 @@ after the last painted number.  Only that screen may overlap BEFORE."
       (let ((total (string-to-number (match-string 1 stream))))
         (if (not after)
             (should (= total count))
-          (should (string-match "pulse[0-9]+\e" after))
-          (let* ((boundary (match-end 0))
+          (should (string-match "\0pulse" after))
+          (let* ((boundary (match-beginning 0))
                  (screen (numbers (substring after 0 boundary)))
                  (live (numbers (substring after boundary)))
                  (last-painted (car (last screen))))
+            (should screen)
             (should (<= 1 (car screen) (1+ count)))
             (should (>= last-painted count))
             (should (equal screen (number-sequence (car screen) last-painted)))
             (should live)
             (should (equal live (number-sequence (1+ last-painted) total)))
-            (message "Engine pulses before=%s snapshot=%S live=%S" count screen live)))))))
+            (message "Engine pulses before=%s snapshot=%S live=%S" count screen live)))
+        total))))
 
 (defun herdr-core-test-finish-pulses (app main read-output)
   "Stop APP's MAIN probe and check READ-OUTPUT against its final count."
@@ -93,13 +97,15 @@ after the last painted number.  Only that screen may overlap BEFORE."
   (herdr-core-test-wait
    (lambda () (string-match-p "total[0-9]+!" (funcall read-output)))
    5 "main output count")
-  (let ((text (funcall read-output)) (pos 0) (n 0))
-    (while (string-match "pulse[0-9]+" text pos)
-      (should (equal (match-string 0 text) (format "pulse%d" (cl-incf n))))
-      (setq pos (match-end 0)))
-    (should (> n 0))
-    (should (string-match-p (format "total%d!" n) text))
-    (message "Verified %d consecutive main outputs" n)))
+  (let ((text (funcall read-output)))
+    (with-temp-buffer
+      (insert text)
+      (should (re-search-backward "total\\([0-9]+\\)!" nil t))
+      (let ((total (string-to-number (match-string 1))))
+        (should (> total 0))
+        (should (re-search-backward "pulse\\([0-9]+\\)" nil t))
+        (should (= total (string-to-number (match-string 1))))
+        total))))
 
 (defun herdr-core-test-set-env (environment name value)
   "Return ENVIRONMENT with NAME set to VALUE."

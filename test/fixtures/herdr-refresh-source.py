@@ -7,12 +7,14 @@ from pathlib import Path
 
 index = sys.argv[1]
 if index == "echo":
+    # NUL is present in live PTY bytes but leaves no cell in a repaint.
+    prefix = "\0" if "mark-live" in sys.argv[2:] else ""
     count = 0
     due = time.monotonic()
     while True:
         if time.monotonic() >= due:
             count += 1
-            print(f"pulse{count}", flush=True)
+            print(f"{prefix}pulse{count}", flush=True)
             due += 0.05
         if select.select([sys.stdin], [], [], max(0, due - time.monotonic()))[0]:
             command = sys.stdin.readline()

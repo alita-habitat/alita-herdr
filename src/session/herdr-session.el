@@ -870,6 +870,7 @@ FORCE-LOADING exposes the loading lifecycle while retaining the old model."
                     0)))
            (request
             (plist-put request :ticket ticket))
+           (event-version (herdr-session-app-document-last-event-version slot))
            (transport-request nil))
       (setf (herdr-session-next-document-request-token
              session)
@@ -901,7 +902,7 @@ FORCE-LOADING exposes the loading lifecycle while retaining the old model."
           (when request-id
             (puthash
              request-id
-             (list :slot slot :request request)
+             (list :slot slot :request request :event-version event-version)
              (herdr-session-pending-document-requests
               session)))))
       transport-request)))
@@ -999,66 +1000,72 @@ One supported form is (SESSION SLOT RESULT [CONTEXT]); the other is
              (or result-or-name
                  herdr-session-document-name))
             selected-result result))
-    (let* ((machine
-            (herdr-session-app-document-machine selected-slot))
-           (available
-            (herdr-session-machine-available-p session machine))
-           (unavailable-reason
-            (or (plist-get
-                 (herdr-session-machine session machine)
-                 :reason)
-                "machine unavailable")))
-      (condition-case err
-          (progn
-            (herdr-session-app-document-apply-get
-             selected-slot selected-result)
-            (herdr-session--parse-document-slot
-             session selected-slot)
-            (unless
-                (eq
-                 (herdr-session-app-document-status
-                  selected-slot)
-                 'ready)
-              (signal 'herdr-session-document-error
-                      (list
-                       "Cannot normalize document"
-                       (herdr-session-app-document-last-error
-                        selected-slot)))))
-        (error
-         (setf
-          (herdr-session-app-document-status selected-slot)
-          'error
-          (herdr-session-app-document-loading selected-slot)
-          nil
-          (herdr-session-app-document-last-error selected-slot)
-          err)))
-      (unless available
-        ;; A late reply may prove the last remote value, but reachability is
-        ;; owned by the current machine route and cannot be overwritten by it.
-        (setf
-         (herdr-session-app-document-status selected-slot)
-         'unavailable
-         (herdr-session-app-document-loading selected-slot) nil
-         (herdr-session-app-document-last-error selected-slot)
-         unavailable-reason)))
-    (herdr-session--publish-document-state
-     session selected-slot context)
-    (when
-        (eq
-         (herdr-session-app-document-status selected-slot)
-         'ready)
-      (herdr-session--publish-document-loaded
-       session selected-slot context)
-      (let ((event-version
-             (herdr-session-app-document-last-event-version
-              selected-slot)))
-        (when (and event-version
-                   (> event-version
-                      (herdr-session-app-document-version
-                       selected-slot)))
-          (herdr-session--request-document-get
-           session selected-slot t))))
-    selected-slot))
+    (herdr-session--apply-document-read session selected-slot selected-result context)))
+
+(cl-defun herdr-session--apply-document-read
+    (session slot result context &optional requested-version)
+  "Apply RESULT to SESSION's SLOT in CONTEXT.
+REQUESTED-VERSION is the last invalidation known when the read began."
+  (let* ((machine
+          (herdr-session-app-document-machine slot))
+         (version (herdr-session--json-get result "version"))
+         (minimum (max (herdr-session-app-document-version slot)
+                       (or requested-version 0)))
+         (latest (herdr-session-app-document-last-event-version slot))
+         (available
+          (herdr-session-machine-available-p session machine))
+         (unavailable-reason
+          (or (plist-get
+               (herdr-session-machine session machine)
+               :reason)
+              "machine unavailable")))
+    ;; A newer event can overtake a read.  Keep the last committed model
+    ;; and CAS together until the new read catches up.  A reply below the
+    ;; floor already known at dispatch must not start a reread loop.
+    (when (and available (integerp version) (>= version minimum)
+               latest (< version latest))
+      (herdr-session--request-document-get session slot t t)
+      (cl-return-from herdr-session--apply-document-read slot))
+    (condition-case err
+        (progn
+          (when (and (integerp version) (< version minimum))
+            (signal 'herdr-session-document-error
+                    (list "doc.get version regressed" minimum version)))
+          (herdr-session-app-document-apply-get
+           slot result)
+          (herdr-session--parse-document-slot
+           session slot)
+          (unless
+              (eq
+               (herdr-session-app-document-status
+                slot)
+               'ready)
+            (signal 'herdr-session-document-error
+                    (list
+                     "Cannot normalize document"
+                     (herdr-session-app-document-last-error
+                      slot)))))
+      (error
+       (setf
+        (herdr-session-app-document-status slot)
+        'error
+        (herdr-session-app-document-loading slot)
+        nil
+        (herdr-session-app-document-last-error slot)
+        err)))
+    (unless available
+      ;; A late reply may prove the last remote value, but reachability is
+      ;; owned by the current machine route and cannot be overwritten by it.
+      (setf
+       (herdr-session-app-document-status slot)
+       'unavailable
+       (herdr-session-app-document-loading slot) nil
+       (herdr-session-app-document-last-error slot)
+       unavailable-reason)))
+  (herdr-session--publish-document-state session slot context)
+  (when (eq (herdr-session-app-document-status slot) 'ready)
+    (herdr-session--publish-document-loaded session slot context))
+  slot)
 
 (defun herdr-session-document-set-result
     (session slot-or-machine result-or-name
@@ -1378,9 +1385,9 @@ Return non-nil when REPLY belonged to a Session document request."
                session slot))
           (pcase kind
             ('doc-get
-             (herdr-session-document-get-result
-              session slot
-              (herdr-session--json-get reply "result")))
+             (herdr-session--apply-document-read
+              session slot (herdr-session--json-get reply "result")
+              nil (plist-get entry :event-version)))
             ('doc-set
              (let ((result
                     (herdr-session--json-get

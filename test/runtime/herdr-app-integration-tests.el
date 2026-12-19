@@ -1442,14 +1442,26 @@ and real input must reach the Core again."
 (ert-deftest herdr-test-app-sync-stall-pulse-overlap ()
   "Only the reattach screen may replay an already delivered prefix."
   (let ((before "pulse1\r\npulse2\r\n")
-        (snapshot "\e[2Jpulse2\r\npulse3\e[4;1H"))
-    (herdr-core-test-check-pulse-feed before (concat snapshot "pulse4\r\ntotal4!"))
-    (dolist (bad (list (concat snapshot "pulse3\r\npulse4\r\ntotal4!")
-                       (concat snapshot "pulse5\r\ntotal5!")
-                       "pulse2\r\npulse3\r\ntotal3!"
-                       "\e[2Jpulse4\e[4;1Hpulse5\r\ntotal5!"))
+        (live "\0pulse4\r\ntotal4!"))
+    (dolist (snapshot '("pulse2\npulse3\n" "\e[2Jpulse2\r\npulse3\e[4;1H"
+                        "pulse2\e[K\r\npulse3\r\n"))
+      (should (= 4 (herdr-core-test-check-pulse-feed before (concat snapshot live)))))
+    (dolist (bad '("pulse2\npulse3\n\0pulse3\n\0pulse4\ntotal4!"
+                   "pulse2\npulse3\n\0pulse5\ntotal5!"
+                   "pulse2\npulse3\ntotal3!"
+                   "pulse4\n\0pulse5\ntotal5!"
+                   "pulse2\npulse3\n\0pulse4\ntotal5!"))
       (should-error (herdr-core-test-check-pulse-feed before bad)
                     :type 'ert-test-failed))))
+
+(ert-deftest herdr-test-app-sync-stall-pulse-screen-tail ()
+  "Scrollback may be incomplete, but the final pulse must match the total."
+  (cl-letf (((symbol-function 'herdr-app-send-terminal-input) #'ignore))
+    (cl-labels ((finish (text)
+                  (herdr-core-test-finish-pulses nil nil (lambda () text))))
+      (should (= 4 (finish "pulse2\npulse3\npulse4\ntotal4!")))
+      (should-error (finish "pulse3\ntotal4!") :type 'ert-test-failed)
+      (should-error (finish "pulse4\npulse3\ntotal4!") :type 'ert-test-failed))))
 
 (ert-deftest herdr-test-app-real-core-sync-stall ()
   "A new baseline replaces stale panes and ignores late process callbacks."
@@ -1554,7 +1566,7 @@ and real input must reach the Core again."
                                   (herdr-app-terminal-attachment app main)))
                     original-generation generation)
               (advice-add #'herdr-terminal-engine-feed :after observe)
-              (herdr-core-test-start-pulses app main)
+              (herdr-core-test-start-pulses app main stall)
               (wait-output)
               (dolist (count '(2 3))
                 (with-selected-window (car (herdr-layout-pane-host-windows))
@@ -1577,11 +1589,12 @@ and real input must reach the Core again."
                     (wait-panes (1- count))
                     (wait-output))
                   (should (eq file-window (selected-window)))))
-              (herdr-core-test-finish-pulses app main #'main-output)
-              (should (eq stall (and after t)))
-              (herdr-core-test-check-pulse-feed
-               (apply #'concat (reverse before))
-               (and after (apply #'concat (reverse after))))
+              (let ((displayed (herdr-core-test-finish-pulses app main #'main-output)))
+                (should (eq stall (and after t)))
+                (should (= displayed
+                           (herdr-core-test-check-pulse-feed
+                            (apply #'concat (reverse before))
+                            (and after (apply #'concat (reverse after)))))))
               (should (equal (herdr-core-test-pane-addresses) (list main)))
               (should (eq 'live (plist-get (herdr-session-terminal
                                             (herdr-app-session app) main) :state)))
@@ -1835,7 +1848,22 @@ and real input must reach the Core again."
         (herdr-app-stop)))))
 
 (ert-deftest herdr-test-app-sync-stall-document-recovery ()
-  "Same-sequence reconnect needs a current, usable local document."
+  (herdr-test-app--document-recovery 'retry))
+
+(ert-deftest herdr-test-app-sync-stall-document-catch-up ()
+  (herdr-test-app--document-recovery 'catch-up))
+
+(ert-deftest herdr-test-app-sync-stall-document-catch-up-error ()
+  (herdr-test-app--document-recovery 'catch-up-error))
+
+(ert-deftest herdr-test-app-sync-stall-document-catch-up-behind ()
+  (herdr-test-app--document-recovery 'catch-up-behind))
+
+(ert-deftest herdr-test-app-sync-stall-document-regression ()
+  (herdr-test-app--document-recovery 'regression))
+
+(defun herdr-test-app--document-recovery (scenario)
+  "Exercise SCENARIO with a same-sequence reconnect and cached layout."
   (save-window-excursion
     (let* ((app (herdr-app-start 'recovery 'recovery))
            (transport (herdr-test-app--ready-app app))
@@ -1864,7 +1892,7 @@ and real input must reach the Core again."
             (herdr-session-set-document-request-port
              session (lambda (_ _request) (cl-incf ticket)))
             (herdr-session-apply-snapshot session snapshot)
-            (reply 1 1 '(("result" . (("version" . 1)
+            (reply 1 1 `(("result" . (("version" . ,(if (eq scenario 'regression) 5 1))
                                       ("value" . "{\"spaces\":[{\"id\":\"a\",\"name\":\"Cached\",\"tabs\":[]}]}")))))
             (herdr-session-transport-lost session "stall")
             (check-stale)
@@ -1893,18 +1921,53 @@ and real input must reach the Core again."
                  session slot '(("version" . 99) ("value" . :null)) context))
               (should (herdr-session-app-document-loading slot)))
             (check-stale)
-            (reply 2 2 '(("error" . (("message" . "denied-document")))))
-            (should (eq 'error (herdr-session-app-document-status slot)))
-            (check-stale)
-            (with-current-buffer "*Messages*"
-              (should (string-match-p "stale.*denied-document" (buffer-string))))
-            (herdr-session-request-document-get session nil "herdr-app")
-            (reply 2 2 '(("result" . (("version" . 2) ("value" . "{")))))
-            (should (eq 'error (herdr-session-app-document-status slot)))
-            (check-stale)
-            (should (herdr-app-last-reconnect-error app))
-            (herdr-session-request-document-get session nil "herdr-app")
-            (reply 2 2 '(("result" . (("version" . 3)
+            (pcase scenario
+              ('regression
+               (reply 2 2 '(("result" . (("version" . 1) ("value" . :null)))))
+               (check-stale)
+               (should (eq 'error (herdr-session-app-document-status slot)))
+               (should (= 5 (herdr-session-app-document-version slot)))
+               (should (string-match-p "regress.*5.*1"
+                                       (format "%s" (herdr-app-last-reconnect-error app))))
+               (herdr-session-request-document-get session nil "herdr-app"))
+              ((or 'catch-up 'catch-up-error 'catch-up-behind)
+               (herdr-session-handle-notification
+                session '(("method" . "event")
+                          ("params" . (("seq" . 8) ("type" . "doc")
+                                       ("data" . (("name" . "herdr-app") ("version" . 3))))))
+                '(:connection-generation 2 :subscription-epoch 2))
+               (reply 2 2 '(("result" . (("version" . 2) ("value" . :null)))))
+               (should (= ticket 3))
+               (check-stale)
+               (should (herdr-session-app-document-loading slot))
+               (should (= 1 (herdr-session-app-document-version slot)))
+               (when (eq scenario 'catch-up-behind)
+                 (reply 2 2 '(("result" . (("version" . 2) ("value" . :null)))))
+                 (check-stale)
+                 (should (= ticket 3))
+                 (should (eq 'error (herdr-session-app-document-status slot)))
+                 (should (herdr-app-last-reconnect-error app))
+                 (herdr-session-request-document-get session nil "herdr-app"))
+               (when (eq scenario 'catch-up-error)
+                 (reply 2 2 '(("error" . (("message" . "catch-up-denied")))))
+                 (check-stale)
+                 (should (eq 'error (herdr-session-app-document-status slot)))
+                 (should (string-match-p "catch-up-denied"
+                                         (format "%s" (herdr-app-last-reconnect-error app))))
+                 (herdr-session-request-document-get session nil "herdr-app")))
+              ('retry
+               (reply 2 2 '(("error" . (("message" . "denied-document")))))
+               (should (eq 'error (herdr-session-app-document-status slot)))
+               (check-stale)
+               (with-current-buffer "*Messages*"
+                 (should (string-match-p "stale.*denied-document" (buffer-string))))
+               (herdr-session-request-document-get session nil "herdr-app")
+               (reply 2 2 '(("result" . (("version" . 2) ("value" . "{")))))
+               (should (eq 'error (herdr-session-app-document-status slot)))
+               (check-stale)
+               (should (herdr-app-last-reconnect-error app))
+               (herdr-session-request-document-get session nil "herdr-app")))
+            (reply 2 2 `(("result" . (("version" . ,(if (eq scenario 'regression) 6 3))
                                       ("value" . "{\"spaces\":[{\"id\":\"a\",\"name\":\"Fresh\",\"tabs\":[]}]}")))))
             (should-not (herdr-app-last-reconnect-error app))
             (with-current-buffer herdr-layout-side-window-buffer-name

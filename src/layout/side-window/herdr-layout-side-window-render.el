@@ -858,12 +858,13 @@ Done; it becomes Idle when that turn is marked seen."
         (let ((busy
                (gethash key
                         herdr-layout-side-window--busy-agent-turns)))
-          (remhash key herdr-layout-side-window--busy-agent-turns)
+          ;; Rendering a completion does not acknowledge it.  Keep the
+          ;; busy turn until seen, including across title-only patches.
           (cond
            ((eql seen-done turn)
             (setq group
                   (herdr-layout-side-window--status-group "idle")))
-           ((or busy
+           ((or (eql busy turn)
                 (> turn (or seen-turn 0))
                 (equal word "done"))
             (setq group
@@ -892,7 +893,9 @@ Done; it becomes Idle when that turn is marked seen."
                herdr-layout-side-window--seen-turns)
       (puthash (copy-tree terminal-key t)
                turn
-               herdr-layout-side-window--seen-done-turns))
+               herdr-layout-side-window--seen-done-turns)
+      (when (eql turn (gethash terminal-key herdr-layout-side-window--busy-agent-turns))
+        (remhash terminal-key herdr-layout-side-window--busy-agent-turns)))
     (dolist (buffer (herdr-layout-side-window--side-buffers))
       (with-current-buffer buffer
         (when (and (derived-mode-p 'alita-herdr-sidebar-mode)
