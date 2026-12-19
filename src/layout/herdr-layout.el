@@ -1489,11 +1489,13 @@ Return all matching Panes, including those in folded Tabs."
                         (herdr-layout--sync-effects layout state)))))))))
 
 (defun herdr-layout--projection-document
-    (projection machine name)
-  "Return PROJECTION's document entry for MACHINE and NAME."
+    (projection machine name &optional machine-id)
+  "Return PROJECTION's entry for MACHINE and NAME under the same MACHINE-ID."
   (cl-find-if
    (lambda (document)
      (and
+      (or (null machine) (null machine-id)
+          (equal machine-id (herdr-layout--data-get document "machine-id")))
       (equal
        machine (herdr-layout--data-get document "machine"))
       (equal
@@ -1516,7 +1518,7 @@ INCLUDE-SHARED-MODEL replaces the normalized model for loaded updates."
                   nil))
          (existing
           (herdr-layout--projection-document
-           projection machine name))
+           projection machine name (herdr-layout--data-get data "machine-id")))
          (document (copy-tree (or existing data) t)))
     (cl-remf document :references)
     (dolist (key
@@ -1580,7 +1582,7 @@ LOADEDP replaces the shared model; otherwise only state metadata changes."
          (name (herdr-layout--data-get data "name"))
          (existing
           (herdr-layout--projection-document
-           projection machine name))
+           projection machine name (herdr-layout--data-get data "machine-id")))
          (incoming-version
           (herdr-layout--data-get data "version"))
          (existing-version

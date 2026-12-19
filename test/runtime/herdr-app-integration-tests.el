@@ -1860,6 +1860,61 @@ and real input must reach the Core again."
             (should-not (herdr-runtime-errors (herdr-app-runtime app))))
         (herdr-app-stop)))))
 
+(ert-deftest herdr-test-app-sync-stall-alias-rebinding ()
+  "A reused alias starts with empty state, even with identical uptime."
+  (save-window-excursion
+    (let* ((app (herdr-app-start 'remote 'remote))
+           (session (herdr-app-session app))
+           (old "{\"spaces\":[{\"id\":\"s\",\"name\":\"Old\",\"tabs\":[]}]}")
+           retired requests)
+      (unwind-protect
+          (cl-labels
+              ((route (id)
+                 (herdr-session-machine-list-result
+                  session `(("machines" . [(("name" . "box") ("id" . ,id)
+                                            ("state" . "connected") ("since_ms" . 42))]))))
+               (reply (id version value)
+                 (herdr-session-submit-event
+                  session (list :type 'transport/message :source 'transport :session-id 'remote
+                                :context '(:connection-generation 1 :subscription-epoch 1)
+                                :payload (list :reply `(("id" . ,id)
+                                                        ("result" . (("version" . ,version)
+                                                                     ("value" . ,value))))))))
+               (projected ()
+                 (cl-find "box" (plist-get (herdr-layout-ui-projection
+                                            (herdr-layout-ui-state (herdr-app-layout app)))
+                                           :documents)
+                          :key (lambda (doc) (plist-get doc :machine)) :test #'equal)))
+            (herdr-test-app--ready-app app)
+            (herdr-session-apply-snapshot session '(("seq" . 1) ("terminals" . [])))
+            (herdr-session-set-document-request-port
+             session (lambda (_ request) (push request requests) (length requests)))
+            (route "core-a")
+            (reply 1 50 old)
+            (setq retired (herdr-session-document session "box"))
+            (should (= 50 (plist-get (projected) :version)))
+            (herdr-session-request-document-get session "box")
+            (herdr-session-request-document-set session "box" "herdr-app" old 50)
+            (route "core-b")
+            (should (equal "core-b" (plist-get (car requests) :machine-id)))
+            (should-not (plist-get (projected) :shared-model))
+            (should-not (herdr-session-app-document-raw-value
+                         (herdr-session-document session "box")))
+            (should-error (herdr-session-request-document-set session "box" "herdr-app" old 50)
+                          :type 'herdr-session-document-error)
+            (reply 4 1 "{\"spaces\":[]}")
+            (reply 2 51 old)
+            (reply 3 52 old)
+            (herdr-session-document-get-result
+             session retired `(("version" . 53) ("value" . ,old)))
+            (herdr-session-document-set-result session retired '(("version" . 54)))
+            (should (= 4 (length requests)))
+            (should (equal "core-b" (plist-get (projected) :machine-id)))
+            (should (= 1 (plist-get (projected) :version)))
+            (should (= 1 (herdr-session-app-document-version
+                          (herdr-session-document session "box")))))
+        (herdr-app-stop)))))
+
 (ert-deftest herdr-test-app-sync-stall-document-timeout ()
   "Successful machine polls cannot mask an unanswered recovery read."
   (herdr-test-app--document-recovery 'timeout))
@@ -2128,7 +2183,11 @@ and real input must reach the Core again."
                          ("params" . (("seq" . 8) ("type" . "doc")
                                       ("data" . (("name" . "herdr-app") ("version" . 3))))))
                '(:connection-generation 2 :subscription-epoch 2))
-              (reply 2 2 '(("result" . (("version" . 99) ("value" . :null)))) nil 2)
+              (let ((event (herdr-session-last-event session))
+                    (transition (herdr-session-last-transition session)))
+                (reply 2 2 '(("result" . (("version" . 99) ("value" . :null)))) nil 2)
+                (should (eq event (herdr-session-last-event session)))
+                (should (eq transition (herdr-session-last-transition session))))
               (unless (eq scenario 'exhaustion)
                 (reply 2 2 '(("result" . (("version" . 2) ("value" . :null))))))
               (should (= ticket (if (eq scenario 'exhaustion) 6 4)))
@@ -2288,6 +2347,19 @@ and real input must reach the Core again."
           (dotimes (_ 3)
             (herdr-transport-feed transport (concat (substring frame start)
                                                    (substring frame 0 start)))
+            (cl-incf now 11)
+            (herdr-app-lifecycle-tick app)
+            (should (eq 'connected (herdr-transport-state transport))))
+          ;; Cross twice more, then grow only this same frame.
+          (dotimes (_ 2)
+            (herdr-transport-feed transport (concat (substring frame start)
+                                                   (substring frame 0 10)))
+            (setq start 10)
+            (cl-incf now 11)
+            (herdr-app-lifecycle-tick app))
+          (dotimes (_ 5)
+            (herdr-transport-feed transport (substring frame start (1+ start)))
+            (cl-incf start)
             (cl-incf now 11)
             (herdr-app-lifecycle-tick app)
             (should (eq 'connected (herdr-transport-state transport))))

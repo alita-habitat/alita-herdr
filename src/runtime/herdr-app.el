@@ -3066,9 +3066,14 @@ intent.  A Session read already in flight is left untouched."
              (crossings (if (and crossed partial)
                             (1+ (plist-get flight :crossings))
                           (plist-get flight :crossings)))
-             (progress (and partial (<= crossings herdr-app-sync-crossing-limit)
-                            (or crossed (> size previous)))))
-        (if (or progress (not (plist-get flight :suspect)))
+             (growing (and (not crossed) (> size previous)))
+             (within-limit (<= crossings herdr-app-sync-crossing-limit))
+             (progress (or growing (and crossed partial within-limit))))
+        (if (or progress
+                (and (not (plist-get flight :suspect))
+                     ;; Let the last growing frame drain before the reply.
+                     (<= crossings (+ herdr-app-sync-crossing-limit
+                                      (if (zerop size) 2 1)))))
             (setf (plist-get flight :observed-at) (float-time)
                   (plist-get flight :crossings) crossings
                   (plist-get flight :frames) frames
