@@ -175,6 +175,10 @@ Session refreshes them from Transport HELLO."
                (herdr-session--json-get hello "generation"))))
     (when (and (stringp core-id)
                (not (string-empty-p core-id)))
+      (when (and (herdr-session-core-id session)
+                 (not (equal core-id (herdr-session-core-id session))))
+        (signal 'herdr-session-error
+                (list "Core identity changed" (herdr-session-core-id session) core-id)))
       (setf (herdr-session-core-id session) core-id))
     (when (and (stringp core-name)
                (not (string-empty-p core-name)))
@@ -850,7 +854,8 @@ form, NAME defaults to `herdr-app'."
   "Ask SESSION's request port to read SLOT unless already pending.
 FORCE permits one refresh after a conflict or newer invalidation.
 FORCE-LOADING exposes the loading lifecycle while retaining the old model."
-  (when (and (herdr-session-document-request-port session)
+  (when (and (or (herdr-session-document-request-port session)
+                 (and force (herdr-session-app-document-read-ticket slot)))
              (herdr-session-machine-available-p
               session
               (herdr-session-app-document-machine slot))
@@ -858,90 +863,73 @@ FORCE-LOADING exposes the loading lifecycle while retaining the old model."
                  (not
                   (herdr-session--document-request-pending-p
                    session slot))))
-    (herdr-session-app-document-mark-loading
-     slot force-loading)
-    (herdr-session--publish-document-state session slot)
-    (let* ((request
-            (herdr-session-app-document-request-get
-             slot 15))
-           (ticket
-            (1+ (or (herdr-session-next-document-request-token
-                     session)
-                    0)))
-           (request
-            (plist-put request :ticket ticket))
-           (event-version (herdr-session-app-document-last-event-version slot))
-           (transport-request nil))
-      (setf (herdr-session-next-document-request-token
-             session)
-            ticket)
-      (condition-case err
-          (setq transport-request
-                (funcall
-                 (herdr-session-document-request-port session)
-                 session request))
-        (error
-         (setf (herdr-session-last-error session) err)
-         (herdr-session-app-document-mark-unavailable
-          slot (error-message-string err))
-         (herdr-session--publish-document-state session slot)
-         (setq transport-request nil)))
-      (when transport-request
-        (let ((request-id
-               (cond
-                ((integerp transport-request)
-                 transport-request)
-                ((herdr-transport-request-p
-                  transport-request)
-                 (herdr-transport-request-id
-                  transport-request))
-                ((and (listp transport-request)
-                      (integerp
-                       (plist-get transport-request :id)))
-                 (plist-get transport-request :id)))))
-          (when request-id
-            (puthash
-             request-id
-             (list :slot slot :request request :event-version event-version)
-             (herdr-session-pending-document-requests
-              session)))))
-      transport-request)))
+    ;; Claim the slot before calling either port.  A nested replacement
+    ;; must win even if the older send returns (or signals) last.
+    (when force
+      (herdr-session--cancel-document-slot-requests session slot t))
+    (let ((ticket (cl-incf (herdr-session-next-document-request-token session)))
+          (event-version (herdr-session-app-document-last-event-version slot)))
+      (setf (herdr-session-app-document-read-ticket slot) ticket)
+      (herdr-session-app-document-mark-loading slot force-loading)
+      (herdr-session--publish-document-state session slot)
+      (when (eql ticket (herdr-session-app-document-read-ticket slot))
+        (condition-case err
+            (let* ((port (or (herdr-session-document-request-port session)
+                             (signal 'herdr-session-document-error
+                                     (list "No document request port is configured"))))
+                   (request (plist-put (herdr-session-app-document-request-get slot 15)
+                                       :ticket ticket))
+                   (sent (funcall port session request))
+                   (id (cond ((integerp sent) sent)
+                             ((herdr-transport-request-p sent)
+                              (herdr-transport-request-id sent))
+                             ((listp sent) (plist-get sent :id)))))
+              (when (eql ticket (herdr-session-app-document-read-ticket slot))
+                (unless (integerp id)
+                  (signal 'herdr-session-document-error
+                          (list "doc.get returned no request id")))
+                (puthash id (list :slot slot :request request :event-version event-version)
+                         (herdr-session-pending-document-requests session))
+                sent))
+          (error
+           (when (eql ticket (herdr-session-app-document-read-ticket slot))
+             (setf (herdr-session-app-document-read-ticket slot) nil
+                   (herdr-session-last-error session) err)
+             (herdr-session-app-document-mark-unavailable slot (error-message-string err))
+             (herdr-session--publish-document-state session slot))
+           nil))))))
 
 (defun herdr-session--document-request-pending-p
     (session slot)
   "Return non-nil when SLOT has an outstanding document request."
-  (let ((pending nil))
-    (maphash
-     (lambda (_id entry)
-       (when (eq slot (plist-get entry :slot))
-         (setq pending t)))
-     (herdr-session-pending-document-requests session))
-    pending))
+  (or (and (herdr-session-app-document-read-ticket slot) t)
+      (catch 'pending
+        (maphash (lambda (_id entry)
+                   (when (eq slot (plist-get entry :slot))
+                     (throw 'pending t)))
+                 (herdr-session-pending-document-requests session))
+        nil)))
 
-(defun herdr-session--cancel-document-slot-requests (session slot)
-  "Forget outstanding document requests for SLOT."
-  (let (request-ids)
+(defun herdr-session--cancel-document-slot-requests (session slot &optional reads-only)
+  "Forget SLOT's requests in SESSION, preserving writes if READS-ONLY."
+  (let ((pending (herdr-session-pending-document-requests session)))
     (maphash
      (lambda (id entry)
-       (when (eq slot (plist-get entry :slot))
-         (push id request-ids)))
-     (herdr-session-pending-document-requests session))
-    (dolist (id request-ids)
-      (remhash id
-               (herdr-session-pending-document-requests session))))
-  (when (herdr-session-app-document-p slot)
-    (setf (herdr-session-app-document-loading slot) nil))
-  nil)
+       (when (and (eq slot (plist-get entry :slot))
+                  (or (not reads-only)
+                      (eq 'doc-get (plist-get (plist-get entry :request) :kind))))
+         (remhash id pending)))
+     pending))
+  (setf (herdr-session-app-document-read-ticket slot) nil
+        (herdr-session-app-document-loading slot) nil))
 
-(defun herdr-session--cancel-document-requests (session)
-  "Forget SESSION's outstanding document replies across a connection scope."
-  (maphash
-   (lambda (_id entry)
-     (let ((slot (plist-get entry :slot)))
-       (when (herdr-session-app-document-p slot)
-         (setf (herdr-session-app-document-loading slot) nil))))
-   (herdr-session-pending-document-requests session))
-  (clrhash (herdr-session-pending-document-requests session))
+(defun herdr-session--cancel-document-requests (session &optional reads-only)
+  "Retire SESSION's requests, preserving writes if READS-ONLY.
+Include reads whose dispatch has not yet returned a transport id."
+  (dolist (slot (herdr-session-documents session))
+    (herdr-session--cancel-document-slot-requests session slot reads-only))
+  (unless reads-only
+    (clrhash (herdr-session-pending-document-requests session)))
   nil)
 
 (defun herdr-session--request-all-documents
@@ -1364,6 +1352,8 @@ Return non-nil when REPLY belonged to a Session document request."
              (kind (plist-get request :kind))
              (error-object
               (herdr-session--json-get reply "error")))
+        (when (eq kind 'doc-get)
+          (setf (herdr-session-app-document-read-ticket slot) nil))
         (if error-object
             (if (eq kind 'doc-set)
                 (herdr-session-document-set-result

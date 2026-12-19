@@ -28,6 +28,7 @@
   status
   dirty
   loading
+  read-ticket
   last-event-version
   last-error)
 

@@ -2799,7 +2799,10 @@ Return non-nil only after the fresh snapshot commits successfully."
            (or force
                (herdr-session-resync-pending session)
                (not (herdr-session-subscribed session))))
-        (setf (herdr-app-subscription-in-flight app) t)
+        ;; A synchronous doc.get failure during subscribe belongs to this
+        ;; attempt.  Only a committed document can clear that diagnostic.
+        (setf (herdr-app-subscription-in-flight app) t
+              (herdr-app-last-reconnect-error app) nil)
         (unwind-protect
             (let ((machine-bootstrap
                    (list :subscription-bootstrap t)))
@@ -2824,7 +2827,6 @@ Return non-nil only after the fresh snapshot commits successfully."
                               (herdr-app-disconnect-requested-p app)))
                           (setf
                            (herdr-app-last-error app) nil
-                           (herdr-app-last-reconnect-error app) nil
                            (herdr-app-reconnect-failures app) 0
                            (herdr-app-reconnect-pending-p app) nil
                            (herdr-app-reconnect-not-before app) nil)
@@ -2985,7 +2987,6 @@ Terminal attachments retain their engine/view for later reattach."
                   (herdr-app--reattach-existing-terminals app)
                   (setf
                    (herdr-app-reconnect-failures app) 0
-                   (herdr-app-last-reconnect-error app) nil
                    (herdr-app-reconnect-pending-p app) nil
                    (herdr-app-reconnect-not-before app) nil)
                   (message "Herdr subscribed generation %s"

@@ -48,13 +48,13 @@
 (declare-function herdr-session-machine-available-p
                   "herdr-session" (session alias))
 (declare-function herdr-session--cancel-document-requests
-                  "herdr-session" (session))
+                  "herdr-session" (session &optional reads-only))
 (declare-function herdr-session--ensure-document
                   "herdr-session" (session machine name))
 (declare-function herdr-session--publish-document-state
                   "herdr-session" (session slot &optional context))
 (declare-function herdr-session--request-document-get
-                  "herdr-session" (session slot &optional force))
+                  "herdr-session" (session slot &optional force force-loading))
 (declare-function herdr-session--document-request-pending-p
                   "herdr-session" (session slot))
 (declare-function herdr-session--request-all-documents
@@ -225,6 +225,8 @@ not part of the snapshot and are re-read after commit."
                   (hash-table-count
                    (herdr-session-terminal-registry session)))
             (herdr-session-last-error session) nil)
+      ;; Retire all pre-snapshot reads before any observer can reenter.
+      (herdr-session--cancel-document-requests session t)
       (when missed
         (setf (herdr-session-missed-count session)
               (1+ (herdr-session-missed-count session))))

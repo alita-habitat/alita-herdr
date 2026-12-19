@@ -139,6 +139,46 @@
      (herdr-session--document-shared-model
       session slot))))
 
+(ert-deftest herdr-test-session-read-ticket-port-removed ()
+  "Losing the request port cannot revive a superseded read."
+  (let* ((session (herdr-test-session--new))
+         (slot (herdr-session-register-app-document session nil "herdr-app")))
+    (herdr-session-set-document-request-port session (lambda (&rest _) 1))
+    (herdr-session-request-document-get session nil)
+    (herdr-session-set-document-request-port session nil)
+    (herdr-session-request-document-get session nil nil t)
+    (herdr-session--handle-doc-reply
+     session '(("id" . 1) ("result" . (("version" . 2) ("value" . :null)))))
+    (should (= 0 (herdr-session-app-document-version slot)))
+    (should-not (herdr-session-app-document-loading slot))
+    (should (eq 'unavailable (herdr-session-app-document-status slot)))))
+
+(ert-deftest herdr-test-session-read-ticket-reentrant-dispatch ()
+  "An older dispatch cannot register or fail after a nested replacement."
+  (dolist (outcome '(success failure))
+    (let* ((session (herdr-test-session--new))
+           (slot (herdr-session-register-app-document session nil "herdr-app"))
+           (pending (herdr-session-pending-document-requests session))
+           (id 0))
+      (herdr-session-set-document-request-port
+       session (lambda (_ _request)
+                 (pcase (cl-incf id)
+                   (1 (herdr-session-request-document-get session nil nil t)
+                      (if (eq outcome 'failure) (error "obsolete") 1))
+                   (n n))))
+      (herdr-session-request-document-get session nil)
+      (should-not (gethash 1 pending))
+      (should (gethash 2 pending))
+      (should (herdr-session-app-document-loading slot))
+      (should-not (herdr-session-last-error session))
+      (herdr-session-request-document-set session nil "herdr-app" '(("spaces" . [])))
+      (herdr-session-request-document-get session nil "other")
+      (herdr-session-request-document-get session nil nil t)
+      (should-not (gethash 2 pending))
+      (should (gethash 3 pending))
+      (should (gethash 4 pending))
+      (should (gethash 5 pending)))))
+
 (ert-deftest herdr-test-session-cas-conflict-requests-fresh-get ()
   "A set conflict remains dirty and emits a fresh get, not a blind retry."
   (let* ((session (herdr-test-session--new))

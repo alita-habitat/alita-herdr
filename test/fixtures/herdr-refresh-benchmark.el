@@ -115,6 +115,13 @@
       (advice-remove #'herdr-terminal-engine-feed observe)
       (dolist (entry hooks) (advice-remove (car entry) (cdr entry))))))
 
+(defun herdr-refresh-finish-pulses (app main output)
+  "Stop APP's MAIN probe and validate its Engine OUTPUT."
+  (let ((total (herdr-core-test-finish-pulses app main output)))
+    (should (= total (herdr-core-test-check-pulse-feed (funcall output) nil)))
+    (message "Verified %d consecutive main Engine pulses" total)
+    total))
+
 (defun herdr-refresh-benchmark (&optional count)
   "Exercise two child shells in an isolated Core with COUNT ticks each."
   (herdr-ghostel-test-isolate-state)
@@ -219,7 +226,7 @@
                              (herdr-refresh-sidebar)))
                  5 "final sibling title after close"))
               (message "after exit %S" (herdr-refresh-sidebar)))
-            (herdr-core-test-finish-pulses app main output)
+            (herdr-refresh-finish-pulses app main output)
             (should (= generation (herdr-transport-connection-generation
                                    (herdr-app-transport app))))
             (should (equal (list main) (herdr-core-test-pane-addresses)))

@@ -15,6 +15,7 @@
 (require 'herdr-test-helper)
 (require 'herdr-ghostel-test-env)
 (require 'herdr-core-test-env)
+(require 'herdr-refresh-benchmark)
 
 (declare-function ghostel--commit-frame "ghostel" (buffer))
 (declare-function herdr-ghostel-display-configured-p
@@ -1454,6 +1455,18 @@ and real input must reach the Core again."
       (should-error (herdr-core-test-check-pulse-feed before bad)
                     :type 'ert-test-failed))))
 
+(ert-deftest herdr-test-app-sync-stall-pulse-benchmark ()
+  "The benchmark retains the entire feed even when the screen scrolls."
+  (cl-letf (((symbol-function 'herdr-app-send-terminal-input) #'ignore))
+    (cl-labels ((finish (text)
+                  (herdr-refresh-finish-pulses nil nil (lambda () text))))
+      (should (= 4 (finish "pulse1\npulse2\npulse3\npulse4\ntotal4!")))
+      (dolist (bad '("pulse1\npulse3\npulse4\ntotal4!"
+                     "pulse1\npulse2\npulse2\npulse3\npulse4\ntotal4!"
+                     "pulse1\npulse3\npulse2\npulse4\ntotal4!"
+                     "pulse1\npulse3\npulse3\npulse4\ntotal4!"))
+        (should-error (finish bad) :type 'ert-test-failed)))))
+
 (ert-deftest herdr-test-app-sync-stall-pulse-screen-tail ()
   "Scrollback may be incomplete, but the final pulse must match the total."
   (cl-letf (((symbol-function 'herdr-app-send-terminal-input) #'ignore))
@@ -1862,7 +1875,28 @@ and real input must reach the Core again."
 (ert-deftest herdr-test-app-sync-stall-document-regression ()
   (herdr-test-app--document-recovery 'regression))
 
-(defun herdr-test-app--document-recovery (scenario)
+(ert-deftest herdr-test-app-sync-stall-document-missed-denied ()
+  (herdr-test-app--document-recovery 'missed-denied))
+
+(ert-deftest herdr-test-app-sync-stall-document-missed-late-success ()
+  (herdr-test-app--document-recovery 'missed-late-success))
+
+(ert-deftest herdr-test-app-sync-stall-document-missed-late-error ()
+  (herdr-test-app--document-recovery 'missed-late-error))
+
+(ert-deftest herdr-test-app-sync-stall-document-missed-send-error ()
+  (herdr-test-app--document-recovery 'missed-send-error))
+
+(ert-deftest herdr-test-app-sync-stall-document-missed-no-id ()
+  (herdr-test-app--document-recovery 'missed-no-id))
+
+(ert-deftest herdr-test-app-sync-stall-document-initial-send-error ()
+  (herdr-test-app--document-recovery 'initial-send-error))
+
+(ert-deftest herdr-test-app-sync-stall-document-core-change ()
+  (herdr-test-app--document-recovery 'core-change))
+
+(cl-defun herdr-test-app--document-recovery (scenario)
   "Exercise SCENARIO with a same-sequence reconnect and cached layout."
   (save-window-excursion
     (let* ((app (herdr-app-start 'recovery 'recovery))
@@ -1873,13 +1907,13 @@ and real input must reach the Core again."
            (ticket 0))
       (unwind-protect
           (cl-labels
-              ((reply (generation epoch body &optional retired)
+              ((reply (generation epoch body &optional retired id)
                  (let ((event
                         (list :type 'transport/message :source 'transport
                               :session-id 'recovery
                               :context (list :connection-generation generation
                                              :subscription-epoch epoch)
-                              :payload (list :reply (cons (cons "id" ticket) body)))))
+                              :payload (list :reply (cons (cons "id" (or id ticket)) body)))))
                    (if retired
                        (herdr-session-submit-event session event)
                      (herdr-app-dispatch-descriptor
@@ -1890,7 +1924,10 @@ and real input must reach the Core again."
                    (should (string-match-p "Cached" (buffer-string))))))
             (herdr-app-install-binding (herdr-app-runtime app) 'transport-message 1 1)
             (herdr-session-set-document-request-port
-             session (lambda (_ _request) (cl-incf ticket)))
+             session (lambda (_ _request)
+                       (when (and (= ticket 1) (eq scenario 'initial-send-error))
+                         (error "initial send failed"))
+                       (cl-incf ticket)))
             (herdr-session-apply-snapshot session snapshot)
             (reply 1 1 `(("result" . (("version" . ,(if (eq scenario 'regression) 5 1))
                                       ("value" . "{\"spaces\":[{\"id\":\"a\",\"name\":\"Cached\",\"tabs\":[]}]}")))))
@@ -1899,13 +1936,31 @@ and real input must reach the Core again."
             (herdr-app-unbind-lifecycle (herdr-app-runtime app) 'connection 1)
             (setf (herdr-transport-connection-generation transport) 2
                   (herdr-app-reconnect-pending-p app) t)
+            (when (eq scenario 'core-change)
+              (setf (herdr-transport-hello transport)
+                    '(("core" . (("id" . "replacement"))))))
             (cl-letf (((symbol-function 'herdr-transport-call)
                        (lambda (_ method &rest _)
                          (pcase method
                            ("events.subscribe" snapshot)
                            ("machine.list" '(("machines" . [])))))))
               (herdr-app-lifecycle-tick app))
+            (when (eq scenario 'core-change)
+              (check-stale)
+              (should-not (herdr-session-subscribed session))
+              (should (equal "core-app-test" (herdr-session-core-id session)))
+              (should (equal "core-app-test" (herdr-session-app-document-core-id slot)))
+              (should (= 1 ticket))
+              (should (string-match-p "Core identity changed"
+                                      (format "%s" (herdr-app-last-reconnect-error app))))
+              (cl-return-from herdr-test-app--document-recovery nil))
             (should (herdr-session-subscribed session))
+            (when (eq scenario 'initial-send-error)
+              (check-stale)
+              (should (string-match-p "initial send failed"
+                                      (format "%s" (herdr-app-last-reconnect-error app))))
+              (herdr-session-set-document-request-port session (lambda (&rest _) (cl-incf ticket)))
+              (should (herdr-session-request-document-get session nil)))
             (should (= ticket 2))
             ;; Even a reused request id cannot validate a retired response.
             (dolist (scope '((1 1) (2 1)))
@@ -1921,6 +1976,29 @@ and real input must reach the Core again."
                  session slot '(("version" . 99) ("value" . :null)) context))
               (should (herdr-session-app-document-loading slot)))
             (check-stale)
+            (when (memq scenario '(missed-denied missed-late-success missed-late-error
+                                   missed-send-error missed-no-id))
+              (let ((port (herdr-session-document-request-port session)))
+                (pcase scenario
+                  ('missed-send-error
+                   (herdr-session-set-document-request-port
+                    session (lambda (&rest _) (error "send failed"))))
+                  ('missed-no-id
+                   (herdr-session-set-document-request-port session #'ignore)))
+                (herdr-session-handle-missed session snapshot)
+                (herdr-session-set-document-request-port session port))
+              (unless (memq scenario '(missed-late-success missed-late-error))
+                (reply 2 2 '(("result" . (("version" . 2) ("value" . :null)))) nil 2)
+                (check-stale)
+                (should (= 1 (herdr-session-app-document-version slot)))
+                (when (eq scenario 'missed-denied)
+                  (should (herdr-session-app-document-loading slot))
+                  (should-not (herdr-app-last-reconnect-error app))
+                  (reply 2 2 '(("error" . (("message" . "denied-missed"))))))
+                (check-stale)
+                (should (herdr-app-last-reconnect-error app))
+                (should-not (herdr-session-app-document-loading slot))
+                (should (herdr-session-request-document-get session nil "herdr-app"))))
             (pcase scenario
               ('regression
                (reply 2 2 '(("result" . (("version" . 1) ("value" . :null)))))
@@ -1969,6 +2047,14 @@ and real input must reach the Core again."
                (herdr-session-request-document-get session nil "herdr-app")))
             (reply 2 2 `(("result" . (("version" . ,(if (eq scenario 'regression) 6 3))
                                       ("value" . "{\"spaces\":[{\"id\":\"a\",\"name\":\"Fresh\",\"tabs\":[]}]}")))))
+            (pcase scenario
+              ('missed-late-success
+               (reply 2 2 '(("result" . (("version" . 2) ("value" . :null)))) nil 2))
+              ('missed-late-error
+               (reply 2 2 '(("error" . (("message" . "obsolete")))) nil 2)))
+            (should (eq 'ready (herdr-session-app-document-status slot)))
+            (should (= (if (eq scenario 'regression) 6 3)
+                       (herdr-session-app-document-version slot)))
             (should-not (herdr-app-last-reconnect-error app))
             (with-current-buffer herdr-layout-side-window-buffer-name
               (should-not header-line-format)
