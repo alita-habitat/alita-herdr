@@ -1893,6 +1893,72 @@ and real input must reach the Core again."
 (ert-deftest herdr-test-app-sync-stall-document-initial-send-error ()
   (herdr-test-app--document-recovery 'initial-send-error))
 
+(ert-deftest herdr-test-app-sync-stall-core-change-handshake ()
+  "Neither explicit startup nor automatic retry may publish a foreign relay."
+  (let* ((app (herdr-app-start 'identity 'identity))
+         (session (herdr-app-session app))
+         (transport (herdr-app-transport app))
+         (native-comp-enable-subr-trampolines nil)
+         (id "replacement")
+         (starts 0) sent states)
+    (unwind-protect
+        (progn
+          (herdr-test-app--set-session-core session)
+          (setf (herdr-app-ever-connected-p app) t)
+          (cl-letf (((symbol-function 'make-process)
+                     (lambda (&rest _)
+                       (make-pipe-process :name "identity-test" :noquery t)))
+                    ((symbol-function 'process-send-string)
+                     (lambda (process bytes)
+                       (if (string-prefix-p "{" bytes)
+                           (progn
+                             (cl-incf starts)
+                             (herdr-transport--process-filter
+                              process
+                              (concat
+                               (json-encode
+                                `(("id" . 0)
+                                  ("result" .
+                                   (("framed" . t)
+                                    ("core" . (("id" . ,id)))
+                                    ("generation" . ,herdr-transport-api-generation)
+                                    ("version" . ,herdr-transport-minimum-core-version)
+                                    ("methods" . ,(vconcat herdr-transport-required-methods))))))
+                               "\n"))
+                             ;; Reenter before transport-start returns to App.
+                             (push (herdr-transport-state transport) states)
+                             (unless (equal id "core-app-test")
+                               (ignore-errors
+                                 (herdr-transport-request-async transport "terminal.run" nil))))
+                         (push bytes sent))))
+                    ((symbol-function 'herdr-transport-call)
+                     (lambda (_ method &rest _)
+                       (push method sent)
+                       (pcase method
+                         ("events.subscribe" '(("channel" . 9) ("seq" . 1) ("terminals" . [])))
+                         ("machine.list" '(("machines" . [])))))))
+            (should-error (herdr-app-connect app :hc-path "/bin/sh")
+                          :type 'herdr-transport-protocol-error)
+            (should (= starts 1))
+            (should-not sent)
+            (should (string-match-p "Core identity changed"
+                                    (format "%s" (herdr-app-last-error app))))
+            (herdr-app--request-auto-reconnect app)
+            (dotimes (_ 2)
+              (setf (herdr-app-reconnect-not-before app) nil)
+              (herdr-app-lifecycle-tick app)
+              (should (herdr-app-reconnect-pending-p app))
+              (should-not sent))
+            (should (= starts 3))
+            (should-not (memq 'connected states))
+            (setq id "core-app-test")
+            (setf (herdr-app-reconnect-not-before app) nil)
+            (herdr-app-lifecycle-tick app)
+            (should (herdr-session-subscribed session))
+            (should (member "events.subscribe" sent))
+            (should-not (herdr-app-reconnect-pending-p app))))
+      (herdr-app-stop))))
+
 (ert-deftest herdr-test-app-sync-stall-document-core-change ()
   (herdr-test-app--document-recovery 'core-change))
 
@@ -1937,7 +2003,9 @@ and real input must reach the Core again."
             (setf (herdr-transport-connection-generation transport) 2
                   (herdr-app-reconnect-pending-p app) t)
             (when (eq scenario 'core-change)
-              (setf (herdr-transport-hello transport)
+              (setf (herdr-transport-process transport)
+                    (make-pipe-process :name "foreign" :noquery t)
+                    (herdr-transport-hello transport)
                     '(("core" . (("id" . "replacement"))))))
             (cl-letf (((symbol-function 'herdr-transport-call)
                        (lambda (_ method &rest _)
@@ -1953,6 +2021,20 @@ and real input must reach the Core again."
               (should (= 1 ticket))
               (should (string-match-p "Core identity changed"
                                       (format "%s" (herdr-app-last-reconnect-error app))))
+              (let ((native-comp-enable-subr-trampolines nil) sent)
+                (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "New"))
+                          ((symbol-function 'process-send-string)
+                           (lambda (_ bytes)
+                             (push bytes sent)
+                             (error "Unexpected business RPC"))))
+                  (should (herdr-layout-frame-mode-active-p (selected-frame)))
+                  (ignore-errors (call-interactively #'alita-herdr-space-new))
+                  (should-not sent)
+                  (should-error
+                   (herdr-transport-request-async transport "doc.set" nil)
+                   :type 'herdr-transport-lost)
+                  (should-not sent)
+                  (should-not (eq 'connected (herdr-transport-state transport)))))
               (cl-return-from herdr-test-app--document-recovery nil))
             (should (herdr-session-subscribed session))
             (when (eq scenario 'initial-send-error)

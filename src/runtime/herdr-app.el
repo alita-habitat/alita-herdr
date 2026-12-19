@@ -2881,6 +2881,8 @@ bindings, subscribes Session, and leaves terminal reattach explicit."
     (setf (herdr-app-connection-options app)
           (list :hc-path hc-path :timeout timeout
                 :subscribe-params subscribe-params))
+    (setf (herdr-transport-expected-core-id transport)
+          (herdr-session-core-id (herdr-app-session app)))
     (herdr-app--configure-transport-callbacks app)
     (dolist (binding-id
              '(transport-message transport-closed transport-error))

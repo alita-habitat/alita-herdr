@@ -177,6 +177,9 @@ Session refreshes them from Transport HELLO."
                (not (string-empty-p core-id)))
       (when (and (herdr-session-core-id session)
                  (not (equal core-id (herdr-session-core-id session))))
+        ;; Injected connections may bypass the real HELLO filter.  Close
+        ;; both framed and port-based sends before reporting the failure.
+        (herdr-transport-stop transport)
         (signal 'herdr-session-error
                 (list "Core identity changed" (herdr-session-core-id session) core-id)))
       (setf (herdr-session-core-id session) core-id))

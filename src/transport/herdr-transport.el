@@ -126,6 +126,7 @@
   channels
   last-error
   hello
+  expected-core-id
   core-generation
   core-version
   stop-requested
@@ -676,6 +677,15 @@ The operation is idempotent for an already-lost transport."
       (signal 'herdr-transport-protocol-error
               (list "Core did not confirm framed mode" hello)))
     (herdr-transport-validate-hello hello)
+    ;; A filter can dispatch trailing frames or reenter callers before
+    ;; start returns.  Never publish a foreign relay as framed or connected.
+    (let ((expected (herdr-transport-expected-core-id transport))
+          (actual (herdr-transport-json-get
+                   (herdr-transport-json-get hello "core") "id")))
+      (when (and expected (stringp actual) (not (string-empty-p actual))
+                 (not (equal expected actual)))
+        (signal 'herdr-transport-protocol-error
+                (list "Core identity changed" expected actual))))
     (setf (herdr-transport-hello transport) hello
           (herdr-transport-core-generation transport)
           (herdr-transport-json-get hello "generation")
