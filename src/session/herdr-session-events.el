@@ -529,16 +529,18 @@ Return the original error form for the Transport callback boundary."
   "Consume complete event lines in SESSION under CONTEXT.
 Return the first ingress error after recovering and draining later complete
 lines, or nil when every line was handled."
-  (let ((pending (herdr-session-event-buffer session))
-        first-error)
-    (while (string-match "\n" pending)
+  (let (pending first-error)
+    ;; Dispatch can reenter and consume queued lines or append a fragment.
+    ;; A replacement subscription owns its own input.
+    (while (and (apply #'herdr-session-context-valid-p session context)
+                (setq pending (herdr-session-event-buffer session))
+                (string-match "\n" pending))
       (let* ((at (match-beginning 0))
              (line (substring pending 0 at))
              message)
-        (setq pending (substring pending (1+ at)))
         ;; Commit framing progress before parsing so one bad complete line can
         ;; never trap the buffer in front of later lines.
-        (setf (herdr-session-event-buffer session) pending)
+        (setf (herdr-session-event-buffer session) (substring pending (1+ at)))
         (unless (string-empty-p (string-trim line))
           (condition-case err
               (progn
@@ -562,7 +564,6 @@ lines, or nil when every line was handled."
               (if message
                   'event-apply-error
                 'malformed-event-json)))))))
-    (setf (herdr-session-event-buffer session) pending)
     first-error))
 
 (defun herdr-session-consume-frame (session transport frame)

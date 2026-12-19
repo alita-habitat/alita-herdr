@@ -335,6 +335,87 @@
                     (herdr-session-machine session "rohan")
                     :core-id)))))
 
+(defun herdr-test-session-events--line (seq title)
+  "Encode a title event with SEQ and TITLE as one complete line."
+  (concat (herdr-transport-json-serialize
+           (herdr-test-session-events--event
+            seq "title" "t1" `(("title" . ,title))))
+          "\n"))
+
+(defun herdr-test-session-events--replay (first nested rest &optional replacement)
+  "Deliver FIRST, injecting NESTED during A, then deliver REST.
+If REPLACEMENT is supplied, switch to that context before NESTED."
+  (let ((session (herdr-test-session-events--new))
+        (context (herdr-test-session-events--context 1 1))
+        seen pending)
+    (setf (herdr-session-connection-generation session) 1
+          (herdr-session-subscription-epoch session) 1)
+    (herdr-session-apply-snapshot
+     session (herdr-test-session-events--snapshot
+              1 (herdr-test-session-events--terminal "t1")))
+    (cl-labels
+        ((feed (bytes)
+           (herdr-session-consume-frame
+            session nil (list :channel 7 :kind-name 'data
+                              :context context :payload bytes))))
+      (herdr-session-set-notification-port
+       session
+       (lambda (_session descriptor)
+         (when (eq (herdr-test-session-events--notification-type descriptor)
+                   'session-terminal-transition)
+           (let ((title (plist-get (herdr-session-terminal session "t1") :title)))
+             (push title seen)
+             (when (and nested (equal title "A"))
+               (when replacement
+                 (herdr-session-unsubscribe session)
+                 (setq context replacement)
+                 (setf (herdr-session-connection-generation session)
+                       (plist-get context :connection-generation)
+                       (herdr-session-subscription-epoch session)
+                       (plist-get context :subscription-epoch)))
+               (feed nested))))))
+      (feed first)
+      (setq pending (herdr-session-event-buffer session))
+      (when rest (feed rest)))
+    (should (equal "" (herdr-session-event-buffer session)))
+    (should (zerop (herdr-session-resync-count session)))
+    (should (zerop (herdr-session-stale-count session)))
+    (should (eq 'ready (herdr-session-state session)))
+    (list pending (nreverse seen))))
+
+(ert-deftest herdr-test-session-reentrant-partial-event ()
+  "A nested half of B survives A and dispatches before C."
+  (let* ((a (herdr-test-session-events--line 2 "A"))
+         (b (herdr-test-session-events--line 3 "B"))
+         (c (herdr-test-session-events--line 4 "C"))
+         (at (/ (length b) 2))
+         (batch (herdr-test-session-events--replay (concat a b c) nil nil)))
+    (should (equal batch '("" ("A" "B" "C"))))
+    (should (equal (herdr-test-session-events--replay
+                    a (substring b 0 at) (concat (substring b at) c))
+                   (list (substring b 0 at) (cadr batch))))))
+
+(ert-deftest herdr-test-session-reentrant-buffered-events ()
+  "Nested input drains queued B and C once and leaves D intact."
+  (let ((a (herdr-test-session-events--line 2 "A"))
+        (b (herdr-test-session-events--line 3 "B"))
+        (c (herdr-test-session-events--line 4 "C"))
+        (d (herdr-test-session-events--line 5 "D")))
+    (should (equal (herdr-test-session-events--replay
+                    (concat a b c) (substring d 0 -1) "\n")
+                   (list (substring d 0 -1) '("A" "B" "C" "D"))))))
+
+(ert-deftest herdr-test-session-reentrant-replacement ()
+  "Retiring A's channel discards queued old lines and preserves new bytes."
+  (let ((a (herdr-test-session-events--line 2 "A"))
+        (old (herdr-test-session-events--line 3 "retired"))
+        (b (herdr-test-session-events--line 3 "B")))
+    (dolist (replacement (list (herdr-test-session-events--context 2 1)
+                               (herdr-test-session-events--context 1 2)))
+      (should (equal (herdr-test-session-events--replay
+                      (concat a old) (substring b 0 -1) "\n" replacement)
+                     (list (substring b 0 -1) '("A" "B")))))))
+
 (ert-deftest herdr-test-session-event-lines-may-span-frames ()
   "A JSON event line can be split across Channel DATA frames."
   (let* ((session (herdr-test-session-events--new))
