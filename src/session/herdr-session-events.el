@@ -567,30 +567,32 @@ lines, or nil when every line was handled."
   "Consume one event-channel FRAME from TRANSPORT in SESSION."
   (let ((kind (plist-get frame :kind-name))
         (context (plist-get frame :context)))
-    (if (eq kind 'lost)
-        (herdr-session-transport-lost
-         session (plist-get frame :reason))
-      (when (eq kind 'data)
-        (let ((payload (plist-get frame :payload)))
-          (setf (herdr-session-event-buffer session)
-                (concat
-                 (herdr-session-event-buffer session)
-                 payload))
-          (let ((ingress-error
-                 (herdr-session--consume-event-lines
-                  session context)))
-            (condition-case nil
-                (herdr-transport-send-credit
-                 transport
-                 (plist-get frame :channel)
-                 (length payload))
-              (error nil))
-            (when ingress-error
-              ;; Preserve the diagnostic expected by Transport consumers while
-              ;; keeping the recovery error inside Session's callback.
-              (when (herdr-transport-p transport)
-                (setf (herdr-transport-callback-error transport)
-                      ingress-error)))))))))
+    (cond
+     ((not (apply #'herdr-session-context-valid-p session context))
+      (herdr-session--stale-event session))
+     ((eq kind 'lost)
+      (herdr-session-transport-lost session (plist-get frame :reason)))
+     ((eq kind 'data)
+      (let ((payload (plist-get frame :payload)))
+        (setf (herdr-session-event-buffer session)
+              (concat
+               (herdr-session-event-buffer session)
+               payload))
+        (let ((ingress-error
+               (herdr-session--consume-event-lines
+                session context)))
+          (condition-case nil
+              (herdr-transport-send-credit
+               transport
+               (plist-get frame :channel)
+               (length payload))
+            (error nil))
+          (when ingress-error
+            ;; Preserve the diagnostic expected by Transport consumers while
+            ;; keeping the recovery error inside Session's callback.
+            (when (herdr-transport-p transport)
+              (setf (herdr-transport-callback-error transport)
+                    ingress-error)))))))))
 
 (defun herdr-session-unsubscribe (session)
   "Stop SESSION's event subscription without closing its Core."
@@ -752,16 +754,9 @@ Terminal and document slots remain until the new facts commit."
      nil context))
   reason)
 
-(defun herdr-session--submit-transport-message
-    (session payload &optional context)
-  "Process transport-message PAYLOAD in SESSION."
-  (let ((context
-         (or context
-             (and (listp payload)
-                  (plist-get payload :generation)
-                  (list :connection-generation
-                        (plist-get payload :generation)))))
-        (reply (and (listp payload) (plist-get payload :reply))))
+(defun herdr-session--submit-transport-message (session payload context)
+  "Process transport-message PAYLOAD in SESSION under CONTEXT."
+  (let ((reply (and (listp payload) (plist-get payload :reply))))
     (cond
      ((and reply (herdr-session--handle-doc-reply session reply))
       t)
@@ -777,16 +772,22 @@ Terminal and document slots remain until the new facts commit."
   (herdr-session--validate-event session event)
   (setf (herdr-session-last-event session) event)
   (pcase (plist-get event :type)
-    ('transport/message
-     (herdr-session--submit-transport-message
-      session
-      (plist-get event :payload)
-      (plist-get event :context)))
-    ((or 'transport/closed 'transport/error)
-     (herdr-session-transport-lost
-      session
-      (or (plist-get (plist-get event :payload) :reason)
-          "Core connection closed")))
+    ((or 'transport/message 'transport/closed 'transport/error)
+     (let* ((payload (plist-get event :payload))
+            (generation (plist-get payload :generation))
+            (context (or (plist-get event :context)
+                         (and generation (list :connection-generation generation)))))
+       ;; Before the first subscription, only the Transport binding knows
+       ;; the generation.  Afterwards reject retired replies before id lookup.
+       (cond
+        ((and (> (herdr-session-connection-generation session) 0)
+              (not (apply #'herdr-session-context-valid-p session context)))
+         (herdr-session--stale-event session))
+        ((eq (plist-get event :type) 'transport/message)
+         (herdr-session--submit-transport-message session payload context))
+        (t
+         (herdr-session-transport-lost
+          session (or (plist-get payload :reason) "Core connection closed"))))))
     ('bridge/lifecycle
      (herdr-session--notify
       session 'bridge-lifecycle

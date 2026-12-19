@@ -11,8 +11,8 @@
         :address "t1" :unqualified-address "t1" :core-id "core"
         :turn 1 :state 'live :availability 'available :status status :title title))
 
-(defun herdr-test-sidebar-start (app &optional raw)
-  "Show one working terminal in APP via a normal projection with RAW document data."
+(defun herdr-test-sidebar-start (app &optional raw routing)
+  "Show one working terminal in APP with RAW document data and ROUTING."
   (let* ((record (herdr-test-sidebar-record "Initial" "working"))
          (documents
           (list (list :machine-id "core" :name "herdr-app" :status 'ready
@@ -26,7 +26,7 @@
          (agents (list (herdr-session-terminal-agent record))))
     (herdr-layout-sync-projection
      (herdr-app-layout app)
-     (list :projection-version 1 :routing '(:seq 1 :state ready)
+     (list :projection-version 1 :routing (or routing '(:seq 1 :state ready))
            :documents documents :terminals terminals :agents agents
            :pane-projection (herdr-session-pane-projection-build
                              documents terminals agents)))))
@@ -44,6 +44,35 @@
            :payload (list :notification-type 'session-terminal-transition
                           :data data))
      1 'sidebar)))
+
+(ert-deftest herdr-test-sidebar-sync-stall-snapshot-scope ()
+  "Only a fresh routing scope can restart the sequence."
+  (save-window-excursion
+    (let* ((app (herdr-app-start 'sidebar 'sidebar))
+           (layout (herdr-app-layout app)))
+      (unwind-protect
+          (cl-labels ((snapshot (generation epoch seq)
+                        (herdr-test-sidebar-start
+                         app nil (list :connection-generation generation
+                                       :subscription-epoch epoch :seq seq :state 'ready)))
+                      (sequence-number ()
+                        (herdr-layout-ui-session-seq (herdr-layout-ui-state layout))))
+            (snapshot 1 1 10)
+            (snapshot 2 2 10)
+            (should (= 2 (herdr-layout-ui-connection-generation
+                          (herdr-layout-ui-state layout))))
+            (snapshot 1 1 100)
+            (should (= 10 (sequence-number)))
+            (snapshot 3 3 0)
+            (should (zerop (sequence-number)))
+            (herdr-test-sidebar-send app 1 'title "Fresh" "working")
+            (snapshot 3 3 1)
+            (snapshot 3 2 100)
+            (with-current-buffer herdr-layout-side-window-buffer-name
+              (should (string-match-p "Fresh" (buffer-string))))
+            (snapshot 3 4 0)
+            (should (zerop (sequence-number))))
+        (herdr-app-stop)))))
 
 (ert-deftest herdr-test-sidebar-title-allocation-scales-with-one-snapshot ()
   "An unrelated document extension should cost less than two full copies."
@@ -124,6 +153,26 @@
                   (should (string-match-p "Error.*Initial" (buffer-string)))
                   (should-not (equal blocked (buffer-string))))))
           (herdr-app-stop))))))
+
+(ert-deftest herdr-test-sidebar-title-carries-agent-changes ()
+  "A title can also change status, remove an Agent or introduce one."
+  (save-window-excursion
+    (let ((app (herdr-app-start 'sidebar 'sidebar)))
+      (unwind-protect
+          (progn
+            (herdr-test-sidebar-start app)
+            (herdr-test-sidebar-send app 2 'title "Broken" "error")
+            (with-current-buffer herdr-layout-side-window-agents-buffer-name
+              (should (string-match-p "WAITING" (buffer-string)))
+              (should (string-match-p "Error: Broken" (buffer-string)))
+              (should-not (string-match-p "WORKING" (buffer-string)))
+              (herdr-test-sidebar-send app 3 'title "Shell" nil)
+              (should (string-match-p "no agents" (buffer-string)))
+              (herdr-test-sidebar-send app 4 'title "New" "working")
+              (should (string-match-p "WORKING" (buffer-string)))
+              (should (string-match-p "New" (buffer-string))))
+            (should-not (herdr-runtime-errors (herdr-app-runtime app))))
+        (herdr-app-stop)))))
 
 (ert-deftest herdr-test-sidebar-status-moves-and-removes-agents ()
   (save-window-excursion

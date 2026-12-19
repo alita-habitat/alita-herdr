@@ -2988,10 +2988,8 @@ Terminal attachments retain their engine/view for later reattach."
                    (herdr-app-last-reconnect-error app) nil
                    (herdr-app-reconnect-pending-p app) nil
                    (herdr-app-reconnect-not-before app) nil)
-                  (message
-                   "Herdr reconnected generation %s"
-                   (herdr-transport-connection-generation
-                    (herdr-app-transport app)))))
+                  (message "Herdr subscribed generation %s"
+                           (herdr-transport-connection-generation transport))))
             (error
              (when
                  (and
@@ -4128,6 +4126,18 @@ shared document itself."
            (herdr-layout-id (herdr-app-layout app)))
         (error
          (setf (herdr-app-last-error app) err)))
+      (when (and (eq notification-type 'session-document-state)
+                 (null (plist-get data :machine))
+                 (equal (plist-get data :name) herdr-session-document-name)
+                 (not (plist-get data :loading))
+                 (memq (plist-get data :status) '(error unavailable))
+                 (eq 'recovering (herdr-layout-ui-connection-state
+                                  (herdr-layout-ui-state (herdr-app-layout app))))
+                 (apply #'herdr-session-context-valid-p session
+                        (plist-get descriptor :context)))
+        (let ((reason (plist-get data :error)))
+          (setf (herdr-app-last-reconnect-error app) reason)
+          (message "Herdr: state stale, doc.get failed: %s" reason)))
       (when (eq notification-type 'session-document-loaded)
         (condition-case err
             (herdr-app--resolve-pending-tab-selects app data)
@@ -4273,7 +4283,16 @@ SESSION-ID defaults to `herdr-session-1'; LAYOUT-ID defaults to
           (herdr-runtime-register-state-committer
            runtime 'layout
            (lambda (state)
-             (setf (herdr-layout-state layout) state)))
+             ;; Nested notifications can be queued.  Report recovery only
+             ;; once Layout actually commits the authoritative document.
+             (let ((previous (herdr-layout-ui-connection-state
+                              (herdr-layout-ui-state layout))))
+               (setf (herdr-layout-state layout) state)
+               (when (and (eq previous 'recovering)
+                          (eq (herdr-layout-ui-connection-state state) 'ready))
+                 (setf (herdr-app-last-reconnect-error app) nil)
+                 (message "Herdr reconnected generation %s"
+                          (herdr-layout-ui-connection-generation state))))))
           (herdr-layout-install-runtime-effects runtime layout)
           (herdr-layout-set-event-port
            layout

@@ -977,13 +977,18 @@ Unavailable machines keep their cached value/model and receive no new get."
            (herdr-session-app-document-last-error slot) err)
      nil)))
 
-(defun herdr-session-document-get-result
+(cl-defun herdr-session-document-get-result
     (session slot-or-machine result-or-name
              &optional result context)
   "Apply a `doc.get' RESULT to SESSION.
 
 One supported form is (SESSION SLOT RESULT [CONTEXT]); the other is
 (SESSION MACHINE NAME RESULT [CONTEXT])."
+  (when (herdr-session-app-document-p slot-or-machine)
+    (setq context (or context result)))
+  (unless (apply #'herdr-session-context-valid-p session context)
+    (cl-return-from herdr-session-document-get-result
+      (herdr-session--stale-event session)))
   (let (selected-slot selected-result)
     (if (herdr-session-app-document-p slot-or-machine)
         (setq selected-slot slot-or-machine

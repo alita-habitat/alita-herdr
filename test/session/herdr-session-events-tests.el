@@ -360,6 +360,17 @@
      (list :channel 7 :kind-name 'data
            :payload (substring message 0 at)
            :context context))
+    ;; A retired channel cannot splice bytes into a partial current line
+    ;; or tear down the replacement subscription.
+    (dolist (old (list (herdr-test-session-events--context 0 1)
+                       (herdr-test-session-events--context 1 0)))
+      (herdr-session-consume-frame
+       session transport
+       (list :channel 7 :kind-name 'data :payload "late" :context old))
+      (herdr-session-consume-frame
+       session transport
+       (list :channel 7 :kind-name 'lost :reason "late" :context old))
+      (should (eq 'ready (herdr-session-state session))))
     (should-not
      (equal "split"
             (plist-get

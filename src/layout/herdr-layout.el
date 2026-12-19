@@ -866,7 +866,13 @@ MISSEDP selects replacement-snapshot semantics."
       (cons (herdr-layout--mark-stale state 'projection-generation)
             nil))
      ((and (integerp seq)
-           (<= seq (herdr-layout-ui-session-seq state)))
+           (<= seq (herdr-layout-ui-session-seq state))
+           ;; Sequence numbers belong to one subscription.  The guard
+           ;; above already rejected regressions in either routing field.
+           (<= (or (plist-get context :connection-generation) 0)
+               (herdr-layout-ui-connection-generation state))
+           (<= (or (plist-get context :subscription-epoch) 0)
+               (herdr-layout-ui-subscription-epoch state)))
       (cons (herdr-layout--mark-stale state 'projection-seq)
             nil))
      ((not
@@ -900,10 +906,10 @@ MISSEDP selects replacement-snapshot semantics."
          state (nreverse terminals) seq)
         (setf
          (herdr-layout-ui-connection-state state)
-         (or
-          (herdr-layout--symbol
-           (herdr-layout--data-get routing "state"))
-          'ready)
+         (if (memq (herdr-layout-ui-connection-state state) '(lost recovering))
+             'recovering
+           (or (herdr-layout--symbol (herdr-layout--data-get routing "state"))
+               'ready))
          (herdr-layout-ui-session-sync-required state) nil
          (herdr-layout-ui-last-transition state)
          (list :kind 'projection
@@ -1028,13 +1034,15 @@ or when the current Tab has no projected Pane tree."
                 tab-key))))
     (plist-get tab :root)))
 
-(defun herdr-layout--empty-workspace-p (pane-projection)
-  "Whether PANE-PROJECTION contains a loaded workspace with zero Spaces."
+(defun herdr-layout--empty-workspace-p (pane-projection &optional cached)
+  "Whether PANE-PROJECTION contains a loaded workspace with zero Spaces.
+CACHED allows the stale sidebar to retain a previously loaded workspace."
   (and (null (plist-get pane-projection :spaces))
        (cl-some
         (lambda (document)
           (and (equal (plist-get document :name) "herdr-app")
-               (eq (plist-get document :status) 'ready)))
+               (or (eq (plist-get document :status) 'ready)
+                   (and cached (integerp (plist-get document :version))))))
         (plist-get pane-projection :documents))))
 
 (defun herdr-layout-sync-pane-host (layout &optional frame)
@@ -1379,6 +1387,7 @@ Return all matching Panes, including those in folded Tabs."
      (t
       (herdr-layout--commit-generation-scope state context)
       (let ((effects nil)
+            (refresh-kind kind)
             normalized)
         (if record
             (progn
@@ -1433,6 +1442,16 @@ Return all matching Panes, including those in folded Tabs."
                           agent
                         (and agent-key (list :key agent-key))))
                (projection (herdr-layout-ui-projection state)))
+          ;; A title event can also change any Agent field.  Only patch
+          ;; rows if replacing the title explains the entire difference.
+          (when (eq kind 'title)
+            (let ((old (cl-find agent-key (plist-get projection :agents)
+                                :key (lambda (item) (plist-get item :key))
+                                :test #'equal)))
+              (unless (equal (and agent-present agent)
+                             (and old (plist-put (copy-sequence old) :title
+                                                 (plist-get agent :title))))
+                (setq refresh-kind 'status))))
           (when (listp projection)
             (setf (herdr-layout-ui-projection state)
                   (herdr-layout--projection-update-agent
@@ -1461,7 +1480,7 @@ Return all matching Panes, including those in folded Tabs."
                     (herdr-layout--layout-effects
                      layout
                      (list (list :kind 'local :handler 'layout/sync-side-window
-                                 :payload (list :terminal-key key :kind kind
+                                 :payload (list :terminal-key key :kind refresh-kind
                                                 :panes panes
                                                 :title (plist-get record :title)))))))
           (herdr-layout--align-tree state)
@@ -1587,6 +1606,16 @@ LOADEDP replaces the shared model; otherwise only state metadata changes."
         state 'document-version name)
        nil))
      (t
+      ;; A subscription snapshot contains terminals and cached documents.
+      ;; Only the local layout loaded for that subscription ends recovery.
+      (when (and loadedp (null machine) (equal name "herdr-app")
+                 (eq (plist-get data :status) 'ready)
+                 (eq (herdr-layout-ui-connection-state state) 'recovering)
+                 (equal (plist-get context :connection-generation)
+                        (herdr-layout-ui-connection-generation state))
+                 (equal (plist-get context :subscription-epoch)
+                        (herdr-layout-ui-subscription-epoch state)))
+        (setf (herdr-layout-ui-connection-state state) 'ready))
       (herdr-layout--commit-generation-scope state context)
       (herdr-layout--projection-update-document
        state data loadedp)
@@ -3510,9 +3539,11 @@ ROLE defaults to `spaces'."
   (and (frame-live-p frame)
        (or (herdr-layout-current-space-key frame)
            (and (herdr-layout--active-frame-p frame)
-                (herdr-layout--empty-workspace-p
-                 (herdr-layout-ui-pane-projection
-                  (herdr-layout--state layout)))))))
+                (let ((state (herdr-layout--state layout)))
+                  (herdr-layout--empty-workspace-p
+                   (herdr-layout-ui-pane-projection state)
+                   (memq (herdr-layout-ui-connection-state state)
+                         '(lost recovering))))))))
 
 (defun herdr-layout--side-window-model (layout frame)
   "Return LAYOUT's renderer model for FRAME, including a loaded empty workspace."
@@ -3813,8 +3844,9 @@ record width and the saved or default height split."
     (herdr-layout-side-window-render-all-spaces spaces-buffer model)
     (with-current-buffer spaces-buffer
       (setq-local header-line-format
-                  (when (eq (herdr-layout-ui-connection-state
-                             (herdr-layout-ui-state layout)) 'lost)
+                  (when (memq (herdr-layout-ui-connection-state
+                               (herdr-layout-ui-state layout))
+                              '(lost recovering))
                     " Herdr: stale")))
     (herdr-layout-side-window-render-agents agents-buffer model)
     (herdr-layout-side-window-render-settings settings-buffer)

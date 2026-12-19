@@ -1439,6 +1439,18 @@ and real input must reach the Core again."
         (message "Collected %s state=%s" child (plist-get record :state))
         (when record (should (eq 'finished (plist-get record :state))))))))
 
+(ert-deftest herdr-test-app-sync-stall-pulse-overlap ()
+  "Only the reattach screen may replay an already delivered prefix."
+  (let ((before "pulse1\r\npulse2\r\n")
+        (snapshot "\e[2Jpulse2\r\npulse3\e[4;1H"))
+    (herdr-core-test-check-pulse-feed before (concat snapshot "pulse4\r\ntotal4!"))
+    (dolist (bad (list (concat snapshot "pulse3\r\npulse4\r\ntotal4!")
+                       (concat snapshot "pulse5\r\ntotal5!")
+                       "pulse2\r\npulse3\r\ntotal3!"
+                       "\e[2Jpulse4\e[4;1Hpulse5\r\ntotal5!"))
+      (should-error (herdr-core-test-check-pulse-feed before bad)
+                    :type 'ert-test-failed))))
+
 (ert-deftest herdr-test-app-real-core-sync-stall ()
   "A new baseline replaces stale panes and ignores late process callbacks."
   (skip-unless (executable-find "hc"))
@@ -1462,7 +1474,14 @@ and real input must reach the Core again."
          (herdr-layout-view-state-file (expand-file-name "view.eld" root))
          (editor (find-file-noselect (expand-file-name "draft.txt" root)))
          (width (frame-width)) (height (frame-height))
-         app)
+         app main-engine original-generation before after
+         (observe
+          (lambda (engine bytes)
+            (when (eq engine main-engine)
+              (if (= original-generation
+                     (herdr-transport-connection-generation (herdr-app-transport app)))
+                  (push bytes before)
+                (push bytes after))))))
     (unwind-protect
         (save-window-excursion
           (delete-other-windows)
@@ -1530,6 +1549,11 @@ and real input must reach the Core again."
               (wait-panes 1)
               (setq main (car (herdr-core-test-pane-addresses))
                     initial-value (herdr-session-app-document-raw-value document))
+              (setq main-engine (herdr-terminal-bridge-engine
+                                 (herdr-app-attachment-bridge
+                                  (herdr-app-terminal-attachment app main)))
+                    original-generation generation)
+              (advice-add #'herdr-terminal-engine-feed :after observe)
               (herdr-core-test-start-pulses app main)
               (wait-output)
               (dolist (count '(2 3))
@@ -1554,6 +1578,10 @@ and real input must reach the Core again."
                     (wait-output))
                   (should (eq file-window (selected-window)))))
               (herdr-core-test-finish-pulses app main #'main-output)
+              (should (eq stall (and after t)))
+              (herdr-core-test-check-pulse-feed
+               (apply #'concat (reverse before))
+               (and after (apply #'concat (reverse after))))
               (should (equal (herdr-core-test-pane-addresses) (list main)))
               (should (eq 'live (plist-get (herdr-session-terminal
                                             (herdr-app-session app) main) :state)))
@@ -1581,6 +1609,7 @@ and real input must reach the Core again."
               (with-current-buffer editor
                 (should (buffer-modified-p))
                 (should (equal "unsaved draft" (buffer-string)))))))
+      (advice-remove #'herdr-terminal-engine-feed observe)
       (when app (herdr-app-stop))
       (set-frame-size nil width height)
       (when (buffer-live-p editor) (kill-buffer editor))
@@ -1772,6 +1801,117 @@ and real input must reach the Core again."
   "The Side Window stays recoverable with a blank central buffer."
   (skip-unless (executable-find "hc"))
   (herdr-test-app--last-terminal-exit nil))
+
+(ert-deftest herdr-test-app-sync-stall-unchanged-baseline ()
+  "A quiet Core returns exactly the same sequence and document on reconnect."
+  (save-window-excursion
+    (let* ((app (herdr-app-start 'quiet 'quiet))
+           (transport (herdr-test-app--ready-app app))
+           (session (herdr-app-session app))
+           (slot (herdr-session-document session nil "herdr-app"))
+           (snapshot (herdr-test-app--terminal-snapshot))
+           (doc '(("version" . 1) ("value" . (("spaces" . []))))))
+      (unwind-protect
+          (progn
+            (herdr-session-set-document-request-port session (lambda (&rest _) 42))
+            (herdr-session-apply-snapshot session snapshot)
+            (herdr-session-document-get-result session slot doc)
+            (herdr-session-transport-lost session "stall")
+            (setf (herdr-transport-connection-generation transport) 2)
+            (cl-letf (((symbol-function 'herdr-transport-call)
+                       (lambda (_ method &rest _)
+                         (pcase method
+                           ("events.subscribe" (cons '("channel" . 9) snapshot))
+                           ("machine.list" '(("machines" . [])))))))
+              (herdr-session-reconnect session transport))
+            (with-current-buffer herdr-layout-side-window-buffer-name
+              (should (equal header-line-format " Herdr: stale")))
+            (herdr-session-document-get-result session slot doc)
+            (with-current-buffer herdr-layout-side-window-buffer-name
+              (should-not header-line-format))
+            (should (eq 'ready (herdr-layout-ui-connection-state
+                                (herdr-layout-ui-state (herdr-app-layout app)))))
+            (should-not (herdr-runtime-errors (herdr-app-runtime app))))
+        (herdr-app-stop)))))
+
+(ert-deftest herdr-test-app-sync-stall-document-recovery ()
+  "Same-sequence reconnect needs a current, usable local document."
+  (save-window-excursion
+    (let* ((app (herdr-app-start 'recovery 'recovery))
+           (transport (herdr-test-app--ready-app app))
+           (session (herdr-app-session app))
+           (slot (herdr-session-document session nil "herdr-app"))
+           (snapshot '(("seq" . 7) ("terminals" . []) ("channel" . 9)))
+           (ticket 0))
+      (unwind-protect
+          (cl-labels
+              ((reply (generation epoch body &optional retired)
+                 (let ((event
+                        (list :type 'transport/message :source 'transport
+                              :session-id 'recovery
+                              :context (list :connection-generation generation
+                                             :subscription-epoch epoch)
+                              :payload (list :reply (cons (cons "id" ticket) body)))))
+                   (if retired
+                       (herdr-session-submit-event session event)
+                     (herdr-app-dispatch-descriptor
+                      (herdr-app-runtime app) 'transport-message event generation generation))))
+               (check-stale ()
+                 (with-current-buffer herdr-layout-side-window-buffer-name
+                   (should (equal " Herdr: stale" header-line-format))
+                   (should (string-match-p "Cached" (buffer-string))))))
+            (herdr-app-install-binding (herdr-app-runtime app) 'transport-message 1 1)
+            (herdr-session-set-document-request-port
+             session (lambda (_ _request) (cl-incf ticket)))
+            (herdr-session-apply-snapshot session snapshot)
+            (reply 1 1 '(("result" . (("version" . 1)
+                                      ("value" . "{\"spaces\":[{\"id\":\"a\",\"name\":\"Cached\",\"tabs\":[]}]}")))))
+            (herdr-session-transport-lost session "stall")
+            (check-stale)
+            (herdr-app-unbind-lifecycle (herdr-app-runtime app) 'connection 1)
+            (setf (herdr-transport-connection-generation transport) 2
+                  (herdr-app-reconnect-pending-p app) t)
+            (cl-letf (((symbol-function 'herdr-transport-call)
+                       (lambda (_ method &rest _)
+                         (pcase method
+                           ("events.subscribe" snapshot)
+                           ("machine.list" '(("machines" . [])))))))
+              (herdr-app-lifecycle-tick app))
+            (should (herdr-session-subscribed session))
+            (should (= ticket 2))
+            ;; Even a reused request id cannot validate a retired response.
+            (dolist (scope '((1 1) (2 1)))
+              (reply (car scope) (cadr scope)
+                     '(("result" . (("version" . 99) ("value" . :null)))) t)
+              (let ((context (list :connection-generation (car scope)
+                                   :subscription-epoch (cadr scope))))
+                (herdr-session-submit-event
+                 session (list :type 'transport/closed :source 'transport
+                               :session-id 'recovery :context context))
+                (should (eq 'ready (herdr-session-state session)))
+                (herdr-session-document-get-result
+                 session slot '(("version" . 99) ("value" . :null)) context))
+              (should (herdr-session-app-document-loading slot)))
+            (check-stale)
+            (reply 2 2 '(("error" . (("message" . "denied-document")))))
+            (should (eq 'error (herdr-session-app-document-status slot)))
+            (check-stale)
+            (with-current-buffer "*Messages*"
+              (should (string-match-p "stale.*denied-document" (buffer-string))))
+            (herdr-session-request-document-get session nil "herdr-app")
+            (reply 2 2 '(("result" . (("version" . 2) ("value" . "{")))))
+            (should (eq 'error (herdr-session-app-document-status slot)))
+            (check-stale)
+            (should (herdr-app-last-reconnect-error app))
+            (herdr-session-request-document-get session nil "herdr-app")
+            (reply 2 2 '(("result" . (("version" . 3)
+                                      ("value" . "{\"spaces\":[{\"id\":\"a\",\"name\":\"Fresh\",\"tabs\":[]}]}")))))
+            (should-not (herdr-app-last-reconnect-error app))
+            (with-current-buffer herdr-layout-side-window-buffer-name
+              (should-not header-line-format)
+              (should (string-match-p "Fresh" (buffer-string))))
+            (should-not (herdr-runtime-errors (herdr-app-runtime app))))
+        (herdr-app-stop)))))
 
 (ert-deftest herdr-test-app-sync-stall-retries-after-unanswered-poll ()
   "A live connection with no replies becomes visibly stale and retries."

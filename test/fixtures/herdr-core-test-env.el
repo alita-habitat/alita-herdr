@@ -56,6 +56,37 @@
                     (shell-quote-argument herdr-refresh-source))
    'user))
 
+(defun herdr-core-test-check-pulse-feed (before after)
+  "Verify main Engine bytes BEFORE loss and AFTER reattach, if any.
+The probe prints plain lines.  Core restores a screen with cursor escapes
+after the last painted number.  Only that screen may overlap BEFORE."
+  (cl-labels ((numbers (text)
+                (let ((pos 0) result)
+                  (while (string-match "pulse\\([0-9]+\\)" text pos)
+                    (push (string-to-number (match-string 1 text)) result)
+                    (setq pos (match-end 0)))
+                  (nreverse result))))
+    (let* ((first (numbers before))
+           (count (length first))
+           (stream (or after before)))
+      (should (> count 0))
+      (should (equal first (number-sequence 1 count)))
+      (should (string-match "total\\([0-9]+\\)!" stream))
+      (let ((total (string-to-number (match-string 1 stream))))
+        (if (not after)
+            (should (= total count))
+          (should (string-match "pulse[0-9]+\e" after))
+          (let* ((boundary (match-end 0))
+                 (screen (numbers (substring after 0 boundary)))
+                 (live (numbers (substring after boundary)))
+                 (last-painted (car (last screen))))
+            (should (<= 1 (car screen) (1+ count)))
+            (should (>= last-painted count))
+            (should (equal screen (number-sequence (car screen) last-painted)))
+            (should live)
+            (should (equal live (number-sequence (1+ last-painted) total)))
+            (message "Engine pulses before=%s snapshot=%S live=%S" count screen live)))))))
+
 (defun herdr-core-test-finish-pulses (app main read-output)
   "Stop APP's MAIN probe and check READ-OUTPUT against its final count."
   (herdr-app-send-terminal-input app main "stop\r" 'user)
