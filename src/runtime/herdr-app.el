@@ -3066,9 +3066,14 @@ intent.  A Session read already in flight is left untouched."
              (crossings (if (and crossed partial)
                             (1+ (plist-get flight :crossings))
                           (plist-get flight :crossings)))
-             (progress (and partial (<= crossings herdr-app-sync-crossing-limit)
-                            (or crossed (> size previous)))))
-        (if (or progress (not (plist-get flight :suspect)))
+             (growing (and (not crossed) (> size previous)))
+             (within-limit (<= crossings herdr-app-sync-crossing-limit))
+             (progress (or growing (and crossed partial within-limit))))
+        (if (or progress
+                (and (not (plist-get flight :suspect))
+                     ;; Let the last growing frame drain before the reply.
+                     (<= crossings (+ herdr-app-sync-crossing-limit
+                                      (if (zerop size) 2 1)))))
             (setf (plist-get flight :observed-at) (float-time)
                   (plist-get flight :crossings) crossings
                   (plist-get flight :frames) frames
@@ -3097,6 +3102,12 @@ resync uses the same protected subscription entry as explicit connects."
                (mod (herdr-app-supervisor-tick-count app) 5))
             (setf (herdr-app-machine-poll-pending-p app) t))
           (herdr-app--check-sync-progress app)
+          (when (and (eq 'recovering (herdr-layout-ui-connection-state
+                                      (herdr-layout-ui-state (herdr-app-layout app))))
+                     (herdr-session-subscribed (herdr-app-session app))
+                     (not (herdr-app-subscription-in-flight app))
+                     (not (herdr-app-reconnect-in-flight app)))
+            (herdr-session-check-recovery-read (herdr-app-session app)))
           (herdr-app--recover-pending-space-creates app)
           (herdr-app--recover-pane-transactions app)
           (cond

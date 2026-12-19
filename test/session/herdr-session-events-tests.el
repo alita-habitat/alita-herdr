@@ -76,6 +76,30 @@
    (plist-get descriptor :payload)
    :notification-type))
 
+(ert-deftest herdr-test-session-retired-callbacks-preserve-current-state ()
+  "Count old data, close and error callbacks without committing them."
+  (let* ((session (herdr-test-session-events--new))
+         (current '(:type transport/message :source transport :session-id s1
+                    :context (:connection-generation 2 :subscription-epoch 3)
+                    :payload (:reply (("method" . "heartbeat") ("params" . (("seq" . 7))))))))
+    (setf (herdr-session-connection-generation session) 2
+          (herdr-session-subscription-epoch session) 3)
+    (herdr-session-apply-snapshot session (herdr-test-session-events--snapshot 7))
+    (herdr-session-submit-event session current)
+    (let ((transition (herdr-session-last-transition session))
+          (state (herdr-session-state session)))
+      (dolist (context '((:connection-generation 1 :subscription-epoch 3)
+                         (:connection-generation 2 :subscription-epoch 2)))
+        (dolist (type '(transport/message transport/closed transport/error))
+          (herdr-session-submit-event
+           session (list :type type :session-id 's1 :source 'transport :context context
+                         :payload '(:reply (("method" . "heartbeat") ("params" . (("seq" . 99)))))))
+          (should (eq current (herdr-session-last-event session)))
+          (should (eq transition (herdr-session-last-transition session)))
+          (should (eq state (herdr-session-state session)))
+          (should (= 7 (herdr-session-last-heartbeat-seq session)))))
+      (should (= 6 (herdr-session-stale-count session))))))
+
 (ert-deftest herdr-test-session-snapshot-is-transactional ()
   "Snapshot replacement commits all records or none."
   (let* ((session (herdr-test-session-events--new))

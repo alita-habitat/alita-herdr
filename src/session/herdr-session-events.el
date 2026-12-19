@@ -54,7 +54,7 @@
 (declare-function herdr-session--publish-document-state
                   "herdr-session" (session slot &optional context))
 (declare-function herdr-session--request-document-get
-                  "herdr-session" (session slot &optional force force-loading))
+                  "herdr-session" (session slot &optional force force-loading previous-read))
 (declare-function herdr-session--document-request-pending-p
                   "herdr-session" (session slot))
 (declare-function herdr-session--request-all-documents
@@ -770,34 +770,42 @@ Terminal and document slots remain until the new facts commit."
       (herdr-session-handle-notification session payload context))
      (t nil))))
 
-(defun herdr-session-submit-event (session event)
+(cl-defun herdr-session-submit-event (session event)
   "Submit control EVENT to SESSION and return a reducer result."
   (herdr-session--validate-event session event)
-  (setf (herdr-session-last-event session) event)
-  (pcase (plist-get event :type)
-    ((or 'transport/message 'transport/closed 'transport/error)
-     (let* ((payload (plist-get event :payload))
-            (generation (plist-get payload :generation))
-            (context (or (plist-get event :context)
-                         (and generation (list :connection-generation generation)))))
-       ;; Before the first subscription, only the Transport binding knows
-       ;; the generation.  Afterwards reject retired replies before id lookup.
-       (cond
-        ((and (> (herdr-session-connection-generation session) 0)
-              (not (apply #'herdr-session-context-valid-p session context)))
-         (herdr-session--stale-event session))
-        ((eq (plist-get event :type) 'transport/message)
-         (herdr-session--submit-transport-message session payload context))
-        (t
-         (herdr-session-transport-lost
-          session (or (plist-get payload :reason) "Core connection closed"))))))
-    ('bridge/lifecycle
-     (herdr-session--notify
-      session 'bridge-lifecycle
-      (plist-get event :payload)
-      (plist-get event :correlation-id)
-      (plist-get event :context)))
-    (_ nil))
+  (let* ((type (plist-get event :type))
+         (payload (plist-get event :payload))
+         (context (plist-get event :context)))
+    (when (memq type '(transport/message transport/closed transport/error))
+      ;; Before the first subscription only Transport knows the generation.
+      (let ((generation (plist-get payload :generation)))
+        (when (and (> (herdr-session-connection-generation session) 0)
+                   (or (and generation
+                            (/= generation (herdr-session-connection-generation session)))
+                       (not (apply #'herdr-session-context-valid-p session context))))
+          (herdr-session--stale-event session)
+          (cl-return-from herdr-session-submit-event
+            (list :state (herdr-session-state session) :effects nil)))
+        (unless context
+          (when generation (setq context (list :connection-generation generation))))))
+    ;; Channel zero also carries poll replies and retired requests.
+    ;; Only replies still owned by Session are Session events.
+    (when (eq type 'transport/message)
+      (let ((id (herdr-session--json-get (plist-get payload :reply) "id")))
+        (when (and (integerp id)
+                   (not (gethash id (herdr-session-pending-document-requests session))))
+          (cl-return-from herdr-session-submit-event
+            (list :state (herdr-session-state session) :effects nil)))))
+    (setf (herdr-session-last-event session) event)
+    (pcase type
+      ('transport/message
+       (herdr-session--submit-transport-message session payload context))
+      ((or 'transport/closed 'transport/error)
+       (herdr-session-transport-lost
+        session (or (plist-get payload :reason) "Core connection closed")))
+      ('bridge/lifecycle
+       (herdr-session--notify
+        session 'bridge-lifecycle payload (plist-get event :correlation-id) context))))
   (list :state (herdr-session-state session) :effects nil))
 
 (defun herdr-session-dispatch (session event)

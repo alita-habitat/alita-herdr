@@ -309,17 +309,9 @@ not own timers or asynchronous retry scheduling."
   "Return JSON VALUE with the parser's null sentinel normalized to nil."
   (unless (eq value :null) value))
 
-(defun herdr-session--stale-event
-    (session &optional terminal)
-  "Count and return a stale event for SESSION and TERMINAL."
-  (setf (herdr-session-stale-count session)
-        (1+ (herdr-session-stale-count session))
-        (herdr-session-last-transition session)
-        (list :kind 'stale
-              :terminal
-              (and terminal
-                   (plist-get terminal :unqualified-address))
-              :seq (herdr-session-seq session)))
+(defun herdr-session--stale-event (session &optional _terminal)
+  "Count discarded ingress separately from SESSION's current transition."
+  (cl-incf (herdr-session-stale-count session))
   nil)
 
 (defun herdr-session--mark-degraded
@@ -382,6 +374,24 @@ stable :key remains canonical."
 
 ;;;; Machine routes
 
+(defun herdr-session--bind-machine-documents (session alias core-id)
+  "Retire documents belonging to a previous permanent CORE-ID for ALIAS."
+  (maphash
+   (lambda (key slot)
+     (when (equal alias (herdr-session-app-document-machine slot))
+       (let ((old-id (herdr-session-app-document-core-id slot)))
+         (if (and old-id core-id (not (equal old-id core-id)))
+             (progn
+               (herdr-session--cancel-document-slot-requests session slot)
+               (remhash key (herdr-session-shared-models session))
+               (puthash key (herdr-session-app-document-create
+                             :machine alias :core-id core-id
+                             :name (herdr-session-app-document-name slot))
+                        (herdr-session-document-slots session)))
+           (setf (herdr-session-app-document-machine-id slot) core-id
+                 (herdr-session-app-document-core-id slot) core-id)))))
+   (herdr-session-document-slots session)))
+
 (defun herdr-session-register-machine
     (session alias core-id &optional name state)
   "Register machine ALIAS and permanent CORE-ID in SESSION.
@@ -422,17 +432,7 @@ an explicit unavailable route and never guessed from ALIAS."
                 :since-ms (plist-get existing :since-ms))))
     (puthash alias machine (herdr-session-machine-routes session))
     (when alias
-      (maphash
-       (lambda (_key slot)
-         (when (equal
-                alias
-                (herdr-session-app-document-machine slot))
-           (setf
-            (herdr-session-app-document-machine-id slot)
-            (plist-get machine :core-id)
-            (herdr-session-app-document-core-id slot)
-            (plist-get machine :core-id))))
-       (herdr-session-document-slots session)))
+      (herdr-session--bind-machine-documents session alias (plist-get machine :core-id)))
     machine))
 
 (defun herdr-session-machine (session alias)
@@ -617,9 +617,15 @@ Return changed, recovered and newly unavailable aliases."
      (lambda (alias route)
        (when alias
          (let* ((previous (gethash alias old-routes))
+                (identity-changed
+                 (not (equal (plist-get previous :core-id) (plist-get route :core-id))))
                 (slot
-                 (herdr-session--ensure-document
-                  session alias herdr-session-document-name))
+                 (progn
+                   (when identity-changed
+                     (herdr-session--bind-machine-documents
+                      session alias (plist-get route :core-id)))
+                   (herdr-session--ensure-document
+                    session alias herdr-session-document-name)))
                 (old-state (plist-get previous :state))
                 (new-state (plist-get route :state))
                 (old-cycle
@@ -629,14 +635,14 @@ Return changed, recovered and newly unavailable aliases."
                  (list new-state
                        (plist-get route :since-ms)))
                 (availability-changed
-                 (or (null previous)
+                 (or identity-changed (null previous)
                      (not (equal old-state new-state))
                      (not (equal
                            (plist-get previous :since-ms)
                            (plist-get route :since-ms)))))
                 (recovered-p
                  (and (eq new-state 'available)
-                      (or (null previous)
+                      (or identity-changed (null previous)
                           (not (eq old-state 'available))
                           (not (equal old-cycle new-cycle))))))
            (setf
@@ -837,13 +843,14 @@ form, NAME defaults to `herdr-app'."
    nil (or context (herdr-session--routing-context session))))
 
 (defun herdr-session--publish-document-loaded
-    (session slot &optional context)
-  "Publish SLOT's normalized model and version as a narrow notification."
+    (session slot &optional context from-write)
+  "Publish SLOT's model, distinguishing a FROM-WRITE acknowledgement."
   (herdr-session--notify
    session 'session-document-loaded
    (append
     (herdr-session--document-state-data session slot)
     (list
+     :from-write from-write
      :shared-model
      (copy-tree
       (herdr-session--document-shared-model session slot) t)
@@ -853,10 +860,11 @@ form, NAME defaults to `herdr-app'."
    nil (or context (herdr-session--routing-context session))))
 
 (defun herdr-session--request-document-get
-    (session slot &optional force force-loading)
+    (session slot &optional force force-loading previous-read)
   "Ask SESSION's request port to read SLOT unless already pending.
 FORCE permits one refresh after a conflict or newer invalidation.
-FORCE-LOADING exposes the loading lifecycle while retaining the old model."
+FORCE-LOADING exposes the loading lifecycle while retaining the old model.
+PREVIOUS-READ carries the timeout and remaining retries across a catch-up."
   (when (and (or (herdr-session-document-request-port session)
                  (and force (herdr-session-app-document-read-ticket slot)))
              (herdr-session-machine-available-p
@@ -880,7 +888,8 @@ FORCE-LOADING exposes the loading lifecycle while retaining the old model."
             (let* ((port (or (herdr-session-document-request-port session)
                              (signal 'herdr-session-document-error
                                      (list "No document request port is configured"))))
-                   (request (plist-put (herdr-session-app-document-request-get slot 15)
+                   (timeout (or (plist-get (plist-get previous-read :request) :timeout) 15))
+                   (request (plist-put (herdr-session-app-document-request-get slot timeout)
                                        :ticket ticket))
                    (sent (funcall port session request))
                    (id (cond ((integerp sent) sent)
@@ -891,7 +900,9 @@ FORCE-LOADING exposes the loading lifecycle while retaining the old model."
                 (unless (integerp id)
                   (signal 'herdr-session-document-error
                           (list "doc.get returned no request id")))
-                (puthash id (list :slot slot :request request :event-version event-version)
+                (puthash id (list :slot slot :request request :event-version event-version
+                                  :deadline (+ (float-time) (plist-get request :timeout))
+                                  :retries (or (plist-get previous-read :retries) 2))
                          (herdr-session-pending-document-requests session))
                 sent))
           (error
@@ -901,6 +912,38 @@ FORCE-LOADING exposes the loading lifecycle while retaining the old model."
              (herdr-session-app-document-mark-unavailable slot (error-message-string err))
              (herdr-session--publish-document-state session slot))
            nil))))))
+
+(defun herdr-session-check-recovery-read (session)
+  "Expire only the current local layout read in SESSION during recovery.
+Each retry gets the request timeout.  A subsequent invalidation can
+start a new read even if all automatic retries were exhausted."
+  (let* ((slot (herdr-session-document session nil))
+         (ticket (and slot (herdr-session-app-document-read-ticket slot)))
+         (pending (herdr-session-pending-document-requests session))
+         expired)
+    (when ticket
+      (maphash
+       (lambda (id entry)
+         (when (and (eq slot (plist-get entry :slot))
+                    (eql ticket (plist-get (plist-get entry :request) :ticket))
+                    (>= (float-time) (plist-get entry :deadline)))
+           (setq expired entry)
+           (remhash id pending)))
+       pending)
+      (when expired
+        (let* ((remaining (plist-get expired :retries))
+               (reason (if (zerop remaining)
+                           "doc.get timed out, retries exhausted"
+                         "doc.get timed out, retrying")))
+          (setf (herdr-session-app-document-read-ticket slot) nil)
+          (herdr-session-app-document-mark-error slot reason)
+          (herdr-session--publish-document-state session slot)
+          (when (and (> remaining 0)
+                     (herdr-session-subscribed session)
+                     (not (herdr-session-app-document-read-ticket slot))
+                     (eq reason (herdr-session-app-document-last-error slot)))
+            (cl-decf (plist-get expired :retries))
+            (herdr-session--request-document-get session slot t t expired)))))))
 
 (defun herdr-session--document-request-pending-p
     (session slot)
@@ -969,6 +1012,14 @@ Unavailable machines keep their cached value/model and receive no new get."
            (herdr-session-app-document-last-error slot) err)
      nil)))
 
+(defun herdr-session--current-document-result-p (session target context)
+  "Check the subscription and any captured document TARGET before applying CONTEXT."
+  (and (apply #'herdr-session-context-valid-p session context)
+       (or (not (herdr-session-app-document-p target))
+           (eq target (herdr-session-document
+                       session (herdr-session-app-document-machine target)
+                       (herdr-session-app-document-name target))))))
+
 (cl-defun herdr-session-document-get-result
     (session slot-or-machine result-or-name
              &optional result context)
@@ -978,7 +1029,7 @@ One supported form is (SESSION SLOT RESULT [CONTEXT]); the other is
 (SESSION MACHINE NAME RESULT [CONTEXT])."
   (when (herdr-session-app-document-p slot-or-machine)
     (setq context (or context result)))
-  (unless (apply #'herdr-session-context-valid-p session context)
+  (unless (herdr-session--current-document-result-p session slot-or-machine context)
     (cl-return-from herdr-session-document-get-result
       (herdr-session--stale-event session)))
   (let (selected-slot selected-result)
@@ -994,10 +1045,11 @@ One supported form is (SESSION SLOT RESULT [CONTEXT]); the other is
     (herdr-session--apply-document-read session selected-slot selected-result context)))
 
 (cl-defun herdr-session--apply-document-read
-    (session slot result context &optional requested-version)
+    (session slot result context &optional read-entry)
   "Apply RESULT to SESSION's SLOT in CONTEXT.
-REQUESTED-VERSION is the last invalidation known when the read began."
-  (let* ((machine
+READ-ENTRY records the last invalidation known when the read began."
+  (let* ((requested-version (plist-get read-entry :event-version))
+         (machine
           (herdr-session-app-document-machine slot))
          (version (herdr-session--json-get result "version"))
          (minimum (max (herdr-session-app-document-version slot)
@@ -1015,7 +1067,7 @@ REQUESTED-VERSION is the last invalidation known when the read began."
     ;; floor already known at dispatch must not start a reread loop.
     (when (and available (integerp version) (>= version minimum)
                latest (< version latest))
-      (herdr-session--request-document-get session slot t t)
+      (herdr-session--request-document-get session slot t t read-entry)
       (cl-return-from herdr-session--apply-document-read slot))
     (condition-case err
         (progn
@@ -1058,12 +1110,17 @@ REQUESTED-VERSION is the last invalidation known when the read began."
     (herdr-session--publish-document-loaded session slot context))
   slot)
 
-(defun herdr-session-document-set-result
+(cl-defun herdr-session-document-set-result
     (session slot-or-machine result-or-name
              &optional result context)
   "Apply a `doc.set' RESULT to SESSION.
 
 Accepted call shapes mirror `herdr-session-document-get-result'."
+  (when (herdr-session-app-document-p slot-or-machine)
+    (setq context (or context result)))
+  (unless (herdr-session--current-document-result-p session slot-or-machine context)
+    (cl-return-from herdr-session-document-set-result
+      (herdr-session--stale-event session)))
   (let (selected-slot selected-result)
     (if (herdr-session-app-document-p slot-or-machine)
         (setq selected-slot slot-or-machine
@@ -1128,6 +1185,12 @@ EXPECTED-VERSION defaults to the cached version.  Return the typed request."
           (herdr-session-app-document-request-set
            slot value version 15))
          (transport-request nil))
+    (when (and machine (herdr-session-machine session machine)
+               (or (not (herdr-session-machine-available-p session machine))
+                   (not (herdr-session-app-document-raw-value-present-p slot))
+                   (not (equal version (herdr-session-app-document-version slot)))))
+      (signal 'herdr-session-document-error
+              (list "Remote write needs a current document" machine version)))
     (unless (herdr-session-document-request-port session)
       (signal 'herdr-session-document-error
               (list "No document request port is configured")))
@@ -1135,7 +1198,7 @@ EXPECTED-VERSION defaults to the cached version.  Return the typed request."
           (funcall
            (herdr-session-document-request-port session)
            session request))
-    (when transport-request
+    (when (and transport-request (eq slot (herdr-session-document session machine name)))
       (let ((request-id
              (cond
               ((integerp transport-request)
@@ -1380,7 +1443,7 @@ Return non-nil when REPLY belonged to a Session document request."
             ('doc-get
              (herdr-session--apply-document-read
               session slot (herdr-session--json-get reply "result")
-              nil (plist-get entry :event-version)))
+              nil entry))
             ('doc-set
              (let ((result
                     (herdr-session--json-get
@@ -1417,7 +1480,7 @@ Return non-nil when REPLY belonged to a Session document request."
                               slot)
                              'ready)
                          (herdr-session--publish-document-loaded
-                          session slot)
+                          session slot nil t)
                        (herdr-session--publish-document-state
                         session slot)))
                  (herdr-session--publish-document-state
