@@ -1098,6 +1098,25 @@ Return the Core address."
               (list "terminal.run returned no address" result)))
     address))
 
+(defun herdr-app--write-document (session machine machine-id name value version)
+  "Submit VALUE at VERSION for NAME, binding remote MACHINE to MACHINE-ID."
+  (if machine
+      (herdr-session-request-document-set
+       session machine name value version machine-id)
+    (herdr-session-request-document-set session nil name value version)))
+
+(defun herdr-app--write-command-document (session slot machine-id value version)
+  "Write a command result VALUE derived from SLOT at VERSION for MACHINE-ID."
+  (let ((alias (herdr-session-app-document-machine slot))
+        (owner (herdr-session-app-document-machine-id slot)))
+    (when (and owner (not (equal owner machine-id)))
+      (signal 'herdr-app-error (list "Document owner changed" machine-id)))
+    (if owner
+        (herdr-app--write-document
+         session alias machine-id herdr-session-document-name value version)
+      (herdr-session-request-document-set
+       session machine-id herdr-session-document-name value version))))
+
 (defun herdr-app--command-effect-tab-new (app payload)
   "Execute tab-new command PAYLOAD for APP.
 The real flow matches Herdr App `tab.new': start a Terminal through
@@ -1163,8 +1182,8 @@ the authoritative document containing it is loaded."
         (herdr-app--pending-tab-select-add
          app machine-id space-id tab-id frame)
         (condition-case err
-            (herdr-session-request-document-set
-             session machine-id herdr-session-document-name
+            (herdr-app--write-command-document
+             session slot machine-id
              (herdr-app--document-with-tab
               raw-value space-id tab-id name pane-id address)
              version)
@@ -1194,8 +1213,8 @@ the authoritative document containing it is loaded."
       (signal 'herdr-app-error
               (list "Space rename needs a ready herdr-app document"
                     space-key version)))
-    (herdr-session-request-document-set
-     session machine-id herdr-session-document-name
+    (herdr-app--write-command-document
+     session slot machine-id
      (herdr-app--document-rename-space raw space-id name)
      version)))
 
@@ -1222,8 +1241,8 @@ the authoritative document containing it is loaded."
       (signal 'herdr-app-error
               (list "Tab rename needs a ready herdr-app document"
                     tab-key version)))
-    (herdr-session-request-document-set
-     session machine-id herdr-session-document-name
+    (herdr-app--write-command-document
+     session slot machine-id
      (herdr-app--document-rename-tab raw space-id tab-id name)
      version)))
 
@@ -1414,9 +1433,10 @@ transaction writes the newest version."
             :deadline
             (+ (float-time)
                herdr-app-pane-transaction-recovery-delay)))
-          (herdr-session-request-document-set
+          (herdr-app--write-document
            session
            (plist-get transaction :machine)
+           (plist-get transaction :machine-id)
            (plist-get transaction :document-name)
            value version))))))
 
@@ -1711,9 +1731,10 @@ instead of risking the transaction's single retry."
                     :retried-p nil
                     :phase 'awaiting-write))
         (condition-case err
-            (herdr-session-request-document-set
+            (herdr-app--write-document
              (plist-get target :session)
              (plist-get target :machine)
+             (plist-get target :machine-id)
              (plist-get target :document-name)
              (car value-change)
              (plist-get target :version))
@@ -2189,8 +2210,8 @@ terminal I/O behind Layout's `layout/space-transaction' effects."
               (value
                (herdr-app--document-without-space
                 raw-value (plist-get payload :space-id))))
-         (herdr-session-request-document-set
-          session machine herdr-session-document-name
+         (herdr-app--write-document
+          session machine (plist-get payload :machine-id) herdr-session-document-name
           value version)))
       ('space-closed
        (dolist (address
@@ -3107,7 +3128,11 @@ resync uses the same protected subscription entry as explicit connects."
                      (herdr-session-subscribed (herdr-app-session app))
                      (not (herdr-app-subscription-in-flight app))
                      (not (herdr-app-reconnect-in-flight app)))
-            (herdr-session-check-recovery-read (herdr-app-session app)))
+            (let ((transport (herdr-app-transport app)))
+              (herdr-session-check-recovery-read
+               (herdr-app-session app)
+               (herdr-transport-frames-consumed transport)
+               (length (herdr-transport-receive-buffer transport)))))
           (herdr-app--recover-pending-space-creates app)
           (herdr-app--recover-pane-transactions app)
           (cond
@@ -4158,8 +4183,11 @@ shared document itself."
           (setf (herdr-app-last-error app) err)))
       ;; Layout has committed this notification before the App advances a
       ;; Pane transaction, so a successful split can focus its new Window.
-      (when (memq notification-type
-                  '(session-document-state session-document-loaded))
+      ;; Failed reads leave the outcome of an outstanding CAS unknown.
+      (when (or (eq notification-type 'session-document-loaded)
+                (and (eq notification-type 'session-document-state)
+                     (or (not (eq (plist-get data :status) 'error))
+                         (plist-get data :from-write))))
         (condition-case err
             (herdr-app--observe-pane-transaction
              app notification-type data)

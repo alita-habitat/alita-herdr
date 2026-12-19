@@ -392,6 +392,12 @@ stable :key remains canonical."
                  (herdr-session-app-document-core-id slot) core-id)))))
    (herdr-session-document-slots session)))
 
+(defun herdr-session--alias-rebound-p (existing core-id)
+  "Keep requiring an explicit write identity once EXISTING changes CORE-ID."
+  (or (plist-get existing :rebound)
+      (and core-id (plist-get existing :core-id)
+           (not (equal core-id (plist-get existing :core-id))))))
+
 (defun herdr-session-register-machine
     (session alias core-id &optional name state)
   "Register machine ALIAS and permanent CORE-ID in SESSION.
@@ -419,6 +425,7 @@ an explicit unavailable route and never guessed from ALIAS."
            (t 'unavailable)))
          (machine
           (list :alias alias
+                :rebound (herdr-session--alias-rebound-p existing core-id)
                 :core-id (or core-id
                              (plist-get existing :core-id))
                 :name (or name
@@ -528,6 +535,7 @@ returns nil rather than treating the alias as a permanent id."
                (herdr-session--nonempty-string-p core-id))))
     (when (herdr-session--nonempty-string-p alias)
       (list :alias alias
+            :rebound (herdr-session--alias-rebound-p existing core-id)
             :core-id core-id
             :name name
             :state (if available 'available 'unavailable)
@@ -831,13 +839,14 @@ form, NAME defaults to `herdr-app'."
          (herdr-session-app-document-last-error slot) t)))
 
 (defun herdr-session--publish-document-state
-    (session slot &optional context)
-  "Publish SLOT's state as a Session notification."
+    (session slot &optional context from-write)
+  "Publish SLOT's state, identifying FROM-WRITE results for CAS observers."
   (herdr-session--notify
    session 'session-document-state
    (append
     (herdr-session--document-state-data session slot)
-    (list :references
+    (list :from-write from-write
+          :references
           (copy-tree
            (herdr-session-reconcile-documents session) t)))
    nil (or context (herdr-session--routing-context session))))
@@ -913,8 +922,10 @@ PREVIOUS-READ carries the timeout and remaining retries across a catch-up."
              (herdr-session--publish-document-state session slot))
            nil))))))
 
-(defun herdr-session-check-recovery-read (session)
+(defun herdr-session-check-recovery-read (session &optional frames partial-size)
   "Expire only the current local layout read in SESSION during recovery.
+FRAMES counts consumed frames.  Only growth of the same partial frame
+(PARTIAL-SIZE in bytes) renews the deadline, never unrelated complete frames.
 Each retry gets the request timeout.  A subsequent invalidation can
 start a new read even if all automatic retries were exhausted."
   (let* ((slot (herdr-session-document session nil))
@@ -925,10 +936,20 @@ start a new read even if all automatic retries were exhausted."
       (maphash
        (lambda (id entry)
          (when (and (eq slot (plist-get entry :slot))
-                    (eql ticket (plist-get (plist-get entry :request) :ticket))
-                    (>= (float-time) (plist-get entry :deadline)))
-           (setq expired entry)
-           (remhash id pending)))
+                    (eql ticket (plist-get (plist-get entry :request) :ticket)))
+           ;; Sample at the request timeout, not on every chunk.  After
+           ;; the first grace period only that same frame may extend it.
+           (when (>= (float-time) (plist-get entry :deadline))
+             (if (and frames partial-size
+                      (or (null (plist-get entry :frames))
+                          (= frames (plist-get entry :frames)))
+                      (> partial-size (or (plist-get entry :partial-size) 0)))
+                 (setf (plist-get entry :frames) frames
+                       (plist-get entry :partial-size) partial-size
+                       (plist-get entry :deadline)
+                       (+ (float-time) (plist-get (plist-get entry :request) :timeout)))
+               (setq expired entry)
+               (remhash id pending)))))
        pending)
       (when expired
         (let* ((remaining (plist-get expired :retries))
@@ -1154,7 +1175,7 @@ Accepted call shapes mirror `herdr-session-document-get-result'."
          session selected-slot t))
        (t
         (herdr-session--publish-document-state
-         session selected-slot context))))
+         session selected-slot context t))))
     selected-slot))
 
 (defun herdr-session-request-document-get
@@ -1172,10 +1193,13 @@ supervisor uses to resolve an uncertain write exactly once."
      session slot force nil)))
 
 (defun herdr-session-request-document-set
-    (session machine name value &optional expected-version)
+    (session machine name value &optional expected-version expected-core-id)
   "Request a CAS write of VALUE to SESSION's MACHINE/NAME document.
-EXPECTED-VERSION defaults to the cached version.  Return the typed request."
-  (let* ((slot
+EXPECTED-VERSION defaults to the cached version.  Return the typed request.
+EXPECTED-CORE-ID identifies the source of VALUE and is required after
+a remote alias has changed owners, even if both CAS versions match."
+  (let* ((route (and machine (herdr-session-machine session machine)))
+         (slot
           (herdr-session--ensure-document
            session machine name))
          (version
@@ -1185,7 +1209,13 @@ EXPECTED-VERSION defaults to the cached version.  Return the typed request."
           (herdr-session-app-document-request-set
            slot value version 15))
          (transport-request nil))
-    (when (and machine (herdr-session-machine session machine)
+    (when (and (or expected-core-id (plist-get route :rebound))
+               (not (and expected-core-id
+                         (equal expected-core-id (plist-get route :core-id))
+                         (equal expected-core-id (herdr-session-app-document-core-id slot)))))
+      (signal 'herdr-session-document-error
+              (list "Remote document identity changed" machine expected-core-id)))
+    (when (and route
                (or (not (herdr-session-machine-available-p session machine))
                    (not (herdr-session-app-document-raw-value-present-p slot))
                    (not (equal version (herdr-session-app-document-version slot)))))
@@ -1397,7 +1427,7 @@ address/key and raw Terminal identity for bridge-local stale checks."
        (herdr-session-terminal-registry session))
       epoch)))
 
-(defun herdr-session--handle-doc-reply (session reply)
+(cl-defun herdr-session--handle-doc-reply (session reply)
   "Apply an outstanding document JSON-RPC REPLY, if any.
 Return non-nil when REPLY belonged to a Session document request."
   (let* ((request-id
@@ -1450,6 +1480,11 @@ Return non-nil when REPLY belonged to a Session document request."
                      reply "result"))
                    (machine
                     (herdr-session-app-document-machine slot)))
+               ;; A notification-triggered read may have overtaken this CAS.
+               (let ((version (herdr-session--json-get result "version")))
+                 (when (and (integerp version)
+                            (< version (herdr-session-app-document-version slot)))
+                   (cl-return-from herdr-session--handle-doc-reply t)))
                ;; Apply the CAS result without publishing an intermediate
                ;; ready state that still carries the old shared model.
                ;; Raw value and normalized model are updated first; a

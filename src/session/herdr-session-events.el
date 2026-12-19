@@ -52,11 +52,9 @@
 (declare-function herdr-session--ensure-document
                   "herdr-session" (session machine name))
 (declare-function herdr-session--publish-document-state
-                  "herdr-session" (session slot &optional context))
+                  "herdr-session" (session slot &optional context from-write))
 (declare-function herdr-session--request-document-get
                   "herdr-session" (session slot &optional force force-loading previous-read))
-(declare-function herdr-session--document-request-pending-p
-                  "herdr-session" (session slot))
 (declare-function herdr-session--request-all-documents
                   "herdr-session" (session &optional context))
 (declare-function herdr-session--publish-projection
@@ -419,9 +417,7 @@ Return the changed record, :removed, or nil for stale/malformed events."
       (let* ((slot
               (herdr-session--ensure-document
                session machine name))
-             (pending
-              (herdr-session--document-request-pending-p
-               session slot)))
+             (pending (herdr-session-app-document-read-ticket slot)))
         (setf (herdr-session-last-document-event-version session)
               version)
         (herdr-session-app-document-mark-dirty slot version)
@@ -430,8 +426,10 @@ Return the changed record, :removed, or nil for stale/malformed events."
         (if (herdr-session-machine-available-p session machine)
             (progn
               (herdr-session--publish-document-state session slot)
-              (unless pending
-                (herdr-session--request-document-get session slot)))
+              ;; A write can remain unanswered even after recovery reads
+              ;; expire.  Only another read can cover this invalidation.
+              (unless (or pending (herdr-session-app-document-read-ticket slot))
+                (herdr-session--request-document-get session slot t)))
           (herdr-session-app-document-mark-unavailable
            slot
            (or (plist-get

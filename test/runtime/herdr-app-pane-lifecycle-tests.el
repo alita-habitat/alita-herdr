@@ -392,6 +392,42 @@
             (should-not (herdr-app-pane-transaction-active app))))
       (herdr-app-stop))))
 
+(ert-deftest herdr-test-app-pane-split-read-timeout-preserves-terminal ()
+  "A lost write reply followed by a read timeout leaves the split intact."
+  (let* ((app (herdr-app-start 'pane-timeout-session 'pane-timeout-layout))
+         (session (herdr-test-pane-lifecycle--ready app))
+         (calls nil)
+         (requests nil)
+         (next-id 250)
+         (raw
+          (herdr-test-pane-lifecycle--document
+           (list
+            (herdr-test-pane-lifecycle--block
+             "pane-a" "terminal-a")))))
+    (unwind-protect
+        (progn
+          (herdr-test-pane-lifecycle--load session raw 3)
+          (herdr-test-pane-lifecycle--with-fake
+              calls requests next-id
+            (herdr-app-pane-split
+             app "right"
+             (herdr-test-pane-lifecycle--pane-key "pane-a"))
+            (let ((written (herdr-test-pane-lifecycle--request-value
+                            (herdr-test-pane-lifecycle--request requests "doc.set")))
+                  (now (+ (float-time) 16))
+                  (native-comp-enable-subr-trampolines nil))
+              (herdr-session-request-document-get session nil "herdr-app" t)
+              (cl-letf (((symbol-function 'float-time) (lambda (&optional _) now)))
+                (herdr-session-check-recovery-read session))
+              (should-not (member "terminal.kill" (herdr-test-pane-lifecycle--methods calls)))
+              (should (= 2 (cl-count "doc.get" (herdr-test-pane-lifecycle--methods calls)
+                                      :test #'equal)))
+              (herdr-test-pane-lifecycle--reply-get
+               session (herdr-test-pane-lifecycle--request requests "doc.get") written 4)
+              (should-not (herdr-app-pane-transaction-active app))
+              (should-not (member "terminal.kill" (herdr-test-pane-lifecycle--methods calls))))))
+      (herdr-app-stop))))
+
 (ert-deftest herdr-test-app-pane-split-timeout-recovers-without-rewrite ()
   "The App supervisor reads back an unresolved split and never rewrites it."
   (let* ((app (herdr-app-start 'pane-timeout-session 'pane-timeout-layout))

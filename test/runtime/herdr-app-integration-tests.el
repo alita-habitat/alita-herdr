@@ -1862,6 +1862,14 @@ and real input must reach the Core again."
 
 (ert-deftest herdr-test-app-sync-stall-alias-rebinding ()
   "A reused alias starts with empty state, even with identical uptime."
+  (herdr-test-app--alias-rebinding 50))
+
+(ert-deftest herdr-test-app-sync-stall-alias-equal-version ()
+  "A delayed write cannot cross an alias change even at the same version."
+  (herdr-test-app--alias-rebinding 1))
+
+(defun herdr-test-app--alias-rebinding (old-version)
+  "Replace a remote Core at OLD-VERSION with another at version one."
   (save-window-excursion
     (let* ((app (herdr-app-start 'remote 'remote))
            (session (herdr-app-session app))
@@ -1890,25 +1898,42 @@ and real input must reach the Core again."
             (herdr-session-set-document-request-port
              session (lambda (_ request) (push request requests) (length requests)))
             (route "core-a")
-            (reply 1 50 old)
+            (reply 1 old-version old)
             (setq retired (herdr-session-document session "box"))
-            (should (= 50 (plist-get (projected) :version)))
+            (should (= old-version (plist-get (projected) :version)))
             (herdr-session-request-document-get session "box")
-            (herdr-session-request-document-set session "box" "herdr-app" old 50)
+            (herdr-session-request-document-set session "box" "herdr-app" old old-version)
             (route "core-b")
             (should (equal "core-b" (plist-get (car requests) :machine-id)))
             (should-not (plist-get (projected) :shared-model))
             (should-not (herdr-session-app-document-raw-value
                          (herdr-session-document session "box")))
-            (should-error (herdr-session-request-document-set session "box" "herdr-app" old 50)
+            (should-error (herdr-session-request-document-set session "box" "herdr-app" old old-version)
                           :type 'herdr-session-document-error)
-            (reply 4 1 "{\"spaces\":[]}")
+            (reply 4 1 (if (= old-version 1)
+                           '(("spaces" . [(("id" . "new") ("name" . "New") ("tabs" . []))]))
+                         "{\"spaces\":[]}"))
             (reply 2 51 old)
             (reply 3 52 old)
             (herdr-session-document-get-result
              session retired `(("version" . 53) ("value" . ,old)))
             (herdr-session-document-set-result session retired '(("version" . 54)))
             (should (= 4 (length requests)))
+            (when (= old-version 1)
+              (should-error (herdr-session-request-document-set
+                             session "box" "herdr-app" old old-version)
+                            :type 'herdr-session-document-error)
+              (route "core-b")
+              (should-error (herdr-session-request-document-set
+                             session "box" "herdr-app" old old-version "core-a")
+                            :type 'herdr-session-document-error)
+              (should (= 4 (length requests)))
+              (herdr-commands-submit
+               'herdr-space-rename
+               '(:space-key (:machine-id "core-b" :space-id "new") :name "Renamed"))
+              (should (= 5 (length requests)))
+              (should (equal "box" (cdr (assoc "on" (plist-get (car requests) :params)))))
+              (should (equal "core-b" (plist-get (car requests) :machine-id))))
             (should (equal "core-b" (plist-get (projected) :machine-id)))
             (should (= 1 (plist-get (projected) :version)))
             (should (= 1 (herdr-session-app-document-version
@@ -1922,6 +1947,22 @@ and real input must reach the Core again."
 (ert-deftest herdr-test-app-sync-stall-document-timeout-exhaustion ()
   "Exhaust the read budget without replaying or retiring a concurrent write."
   (herdr-test-app--document-recovery 'exhaustion))
+
+(ert-deftest herdr-test-app-sync-stall-notification-before-write-reply ()
+  "An invalidation after exhaustion must survive a later CAS acknowledgement."
+  (herdr-test-app--document-recovery 'pending-write))
+
+(ert-deftest herdr-test-app-sync-stall-write-after-fresh-read ()
+  "A delayed acknowledgement cannot replace a newer recovered layout."
+  (herdr-test-app--document-recovery 'late-write))
+
+(ert-deftest herdr-test-app-sync-stall-growing-recovery-frame ()
+  "A single growing reply outlives the entire read retry budget."
+  (herdr-test-app--document-recovery 'slow-read))
+
+(ert-deftest herdr-test-app-sync-stall-unrelated-partial-frames ()
+  "Repeated short bursts of unrelated traffic cannot hide a lost read."
+  (herdr-test-app--document-recovery 'bursts))
 
 (ert-deftest herdr-test-app-sync-stall-document-recovery ()
   (herdr-test-app--document-recovery 'retry))
@@ -2049,6 +2090,12 @@ and real input must reach the Core again."
                        (herdr-session-submit-event session event)
                      (herdr-app-dispatch-descriptor
                       (herdr-app-runtime app) 'transport-message event generation generation))))
+               (notify-newer ()
+                  (herdr-session-handle-notification
+                   session '(("method" . "event")
+                             ("params" . (("seq" . 8) ("type" . "doc")
+                                          ("data" . (("name" . "herdr-app") ("version" . 3))))))
+                   '(:connection-generation 2 :subscription-epoch 2)))
                (check-stale ()
                  (with-current-buffer herdr-layout-side-window-buffer-name
                    (should (equal " Herdr: stale" header-line-format))
@@ -2147,17 +2194,23 @@ and real input must reach the Core again."
                 (should (herdr-app-last-reconnect-error app))
                 (should-not (herdr-session-app-document-loading slot))
                 (should (herdr-session-request-document-get session nil "herdr-app"))))
-            (when (memq scenario '(timeout exhaustion))
-              (when (eq scenario 'exhaustion)
+            (when (memq scenario '(timeout exhaustion pending-write late-write bursts))
+              (unless (eq scenario 'timeout)
                 (herdr-session-request-document-set
                  session nil "herdr-app" (herdr-session-app-document-raw-value slot)))
-              (let ((poll 100))
+              (let ((poll 100)
+                    (output (herdr-transport-frame-encode 7 herdr-transport-frame-data "output")))
                 (cl-letf (((symbol-function 'float-time) (lambda (&optional _) now))
                           ((symbol-function 'herdr-transport-request-async)
                            (lambda (_ method &rest _)
                              (should (equal method "machine.list"))
                              (list :id (cl-incf poll)))))
-                  (dotimes (_ (if (eq scenario 'exhaustion) 90 16))
+                  (dotimes (n (if (eq scenario 'timeout) 16 90))
+                    (when (eq scenario 'bursts)
+                      (pcase (mod n 5)
+                        (0 (herdr-transport-feed transport (substring output 0 1)))
+                        (1 (herdr-transport-feed transport (substring output 1 3)))
+                        (2 (herdr-transport-feed transport (substring output 3)))))
                     (cl-incf now)
                     (herdr-app-lifecycle-tick app)
                     (when (herdr-app-machine-list-in-flight app)
@@ -2167,30 +2220,31 @@ and real input must reach the Core again."
                                   (format "{\"id\":%d,\"result\":{\"machines\":[]}}" poll)))
                       (should-not (herdr-app-machine-list-in-flight app)))))
                 (should (> poll 101)))
-              (when (eq scenario 'exhaustion)
+              (unless (eq scenario 'timeout)
                 (should (= ticket 5))
                 (should-not (herdr-session-app-document-loading slot))
                 (should (string-match-p "exhausted" (format "%s" (herdr-app-last-reconnect-error app))))
                 (check-stale)
-                (reply 2 2 '(("result" . (("version" . 2)))) nil 3)
-                (should (= 2 (herdr-session-app-document-version slot)))
+                (when (memq scenario '(pending-write late-write))
+                  (notify-newer)
+                  (should (= ticket 6)))
+                (unless (eq scenario 'late-write)
+                  (reply 2 2 '(("result" . (("version" . 2)))) nil 3)
+                  (should (= 2 (herdr-session-app-document-version slot))))
                 (check-stale))
-              (should (= ticket (if (eq scenario 'exhaustion) 5 3)))
+              (should (= ticket (pcase scenario ('timeout 3) ((or 'exhaustion 'bursts) 5) (_ 6))))
               (check-stale)
               (should (string-match-p "doc.get" (format "%s" (herdr-app-last-reconnect-error app))))
-              (herdr-session-handle-notification
-               session '(("method" . "event")
-                         ("params" . (("seq" . 8) ("type" . "doc")
-                                      ("data" . (("name" . "herdr-app") ("version" . 3))))))
-               '(:connection-generation 2 :subscription-epoch 2))
+              (when (memq scenario '(timeout exhaustion bursts))
+                (notify-newer))
               (let ((event (herdr-session-last-event session))
                     (transition (herdr-session-last-transition session)))
                 (reply 2 2 '(("result" . (("version" . 99) ("value" . :null)))) nil 2)
                 (should (eq event (herdr-session-last-event session)))
                 (should (eq transition (herdr-session-last-transition session))))
-              (unless (eq scenario 'exhaustion)
+              (when (eq scenario 'timeout)
                 (reply 2 2 '(("result" . (("version" . 2) ("value" . :null))))))
-              (should (= ticket (if (eq scenario 'exhaustion) 6 4)))
+              (should (= ticket (if (eq scenario 'timeout) 4 6)))
               (check-stale))
             (pcase scenario
               ('regression
@@ -2238,9 +2292,25 @@ and real input must reach the Core again."
                (check-stale)
                (should (herdr-app-last-reconnect-error app))
                (herdr-session-request-document-get session nil "herdr-app")))
-            (reply 2 2 `(("result" . (("version" . ,(if (eq scenario 'regression) 6 3))
-                                      ("value" . "{\"spaces\":[{\"id\":\"a\",\"name\":\"Fresh\",\"tabs\":[]}]}")))))
+            (if (eq scenario 'slow-read)
+                (let ((frame (herdr-transport-frame-encode
+                              0 herdr-transport-frame-data
+                              "{\"id\":2,\"result\":{\"version\":3,\"value\":{\"spaces\":[{\"id\":\"a\",\"name\":\"Fresh\",\"tabs\":[]}]}}}")))
+                  (cl-letf (((symbol-function 'float-time) (lambda (&optional _) now))
+                            ((symbol-function 'herdr-transport-request-async)
+                             (lambda (&rest _) '(:id 101))))
+                    (dotimes (n 7)
+                      (herdr-transport-feed transport (substring frame n (1+ n)))
+                      (cl-incf now 10)
+                      (herdr-app-lifecycle-tick app)
+                      (check-stale))
+                    (herdr-transport-feed transport (substring frame 7)))
+                  (should (= 2 ticket))
+                  (should (= 2 (herdr-transport-connection-generation transport))))
+              (reply 2 2 `(("result" . (("version" . ,(if (eq scenario 'regression) 6 3))
+                                        ("value" . "{\"spaces\":[{\"id\":\"a\",\"name\":\"Fresh\",\"tabs\":[]}]}"))))))
             (pcase scenario
+              ('late-write (reply 2 2 '(("result" . (("version" . 2)))) nil 3))
               ('timeout (reply 2 2 '(("error" . (("message" . "late")))) nil 2))
               ('missed-late-success
                (reply 2 2 '(("result" . (("version" . 2) ("value" . :null)))) nil 2))
