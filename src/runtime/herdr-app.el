@@ -3097,6 +3097,12 @@ resync uses the same protected subscription entry as explicit connects."
                (mod (herdr-app-supervisor-tick-count app) 5))
             (setf (herdr-app-machine-poll-pending-p app) t))
           (herdr-app--check-sync-progress app)
+          (when (and (eq 'recovering (herdr-layout-ui-connection-state
+                                      (herdr-layout-ui-state (herdr-app-layout app))))
+                     (herdr-session-subscribed (herdr-app-session app))
+                     (not (herdr-app-subscription-in-flight app))
+                     (not (herdr-app-reconnect-in-flight app)))
+            (herdr-session-check-recovery-read (herdr-app-session app)))
           (herdr-app--recover-pending-space-creates app)
           (herdr-app--recover-pane-transactions app)
           (cond

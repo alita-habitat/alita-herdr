@@ -54,7 +54,7 @@
 (declare-function herdr-session--publish-document-state
                   "herdr-session" (session slot &optional context))
 (declare-function herdr-session--request-document-get
-                  "herdr-session" (session slot &optional force force-loading))
+                  "herdr-session" (session slot &optional force force-loading previous-read))
 (declare-function herdr-session--document-request-pending-p
                   "herdr-session" (session slot))
 (declare-function herdr-session--request-all-documents

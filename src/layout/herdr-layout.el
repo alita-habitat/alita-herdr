@@ -1609,6 +1609,7 @@ LOADEDP replaces the shared model; otherwise only state metadata changes."
       ;; A subscription snapshot contains terminals and cached documents.
       ;; Only the local layout loaded for that subscription ends recovery.
       (when (and loadedp (null machine) (equal name "herdr-app")
+                 (not (plist-get data :from-write))
                  (eq (plist-get data :status) 'ready)
                  (eq (herdr-layout-ui-connection-state state) 'recovering)
                  (equal (plist-get context :connection-generation)

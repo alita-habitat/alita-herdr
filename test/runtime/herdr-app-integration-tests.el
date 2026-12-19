@@ -1860,6 +1860,14 @@ and real input must reach the Core again."
             (should-not (herdr-runtime-errors (herdr-app-runtime app))))
         (herdr-app-stop)))))
 
+(ert-deftest herdr-test-app-sync-stall-document-timeout ()
+  "Successful machine polls cannot mask an unanswered recovery read."
+  (herdr-test-app--document-recovery 'timeout))
+
+(ert-deftest herdr-test-app-sync-stall-document-timeout-exhaustion ()
+  "Exhaust the read budget without replaying or retiring a concurrent write."
+  (herdr-test-app--document-recovery 'exhaustion))
+
 (ert-deftest herdr-test-app-sync-stall-document-recovery ()
   (herdr-test-app--document-recovery 'retry))
 
@@ -1970,6 +1978,8 @@ and real input must reach the Core again."
            (session (herdr-app-session app))
            (slot (herdr-session-document session nil "herdr-app"))
            (snapshot '(("seq" . 7) ("terminals" . []) ("channel" . 9)))
+           (now (float-time))
+           (native-comp-enable-subr-trampolines nil)
            (ticket 0))
       (unwind-protect
           (cl-labels
@@ -2007,7 +2017,8 @@ and real input must reach the Core again."
                     (make-pipe-process :name "foreign" :noquery t)
                     (herdr-transport-hello transport)
                     '(("core" . (("id" . "replacement"))))))
-            (cl-letf (((symbol-function 'herdr-transport-call)
+            (cl-letf (((symbol-function 'float-time) (lambda (&optional _) now))
+                      ((symbol-function 'herdr-transport-call)
                        (lambda (_ method &rest _)
                          (pcase method
                            ("events.subscribe" snapshot)
@@ -2081,6 +2092,47 @@ and real input must reach the Core again."
                 (should (herdr-app-last-reconnect-error app))
                 (should-not (herdr-session-app-document-loading slot))
                 (should (herdr-session-request-document-get session nil "herdr-app"))))
+            (when (memq scenario '(timeout exhaustion))
+              (when (eq scenario 'exhaustion)
+                (herdr-session-request-document-set
+                 session nil "herdr-app" (herdr-session-app-document-raw-value slot)))
+              (let ((poll 100))
+                (cl-letf (((symbol-function 'float-time) (lambda (&optional _) now))
+                          ((symbol-function 'herdr-transport-request-async)
+                           (lambda (_ method &rest _)
+                             (should (equal method "machine.list"))
+                             (list :id (cl-incf poll)))))
+                  (dotimes (_ (if (eq scenario 'exhaustion) 90 16))
+                    (cl-incf now)
+                    (herdr-app-lifecycle-tick app)
+                    (when (herdr-app-machine-list-in-flight app)
+                      (herdr-transport-feed
+                       transport (herdr-transport-frame-encode
+                                  0 herdr-transport-frame-data
+                                  (format "{\"id\":%d,\"result\":{\"machines\":[]}}" poll)))
+                      (should-not (herdr-app-machine-list-in-flight app)))))
+                (should (> poll 101)))
+              (when (eq scenario 'exhaustion)
+                (should (= ticket 5))
+                (should-not (herdr-session-app-document-loading slot))
+                (should (string-match-p "exhausted" (format "%s" (herdr-app-last-reconnect-error app))))
+                (check-stale)
+                (reply 2 2 '(("result" . (("version" . 2)))) nil 3)
+                (should (= 2 (herdr-session-app-document-version slot)))
+                (check-stale))
+              (should (= ticket (if (eq scenario 'exhaustion) 5 3)))
+              (check-stale)
+              (should (string-match-p "doc.get" (format "%s" (herdr-app-last-reconnect-error app))))
+              (herdr-session-handle-notification
+               session '(("method" . "event")
+                         ("params" . (("seq" . 8) ("type" . "doc")
+                                      ("data" . (("name" . "herdr-app") ("version" . 3))))))
+               '(:connection-generation 2 :subscription-epoch 2))
+              (reply 2 2 '(("result" . (("version" . 99) ("value" . :null)))) nil 2)
+              (unless (eq scenario 'exhaustion)
+                (reply 2 2 '(("result" . (("version" . 2) ("value" . :null))))))
+              (should (= ticket (if (eq scenario 'exhaustion) 6 4)))
+              (check-stale))
             (pcase scenario
               ('regression
                (reply 2 2 '(("result" . (("version" . 1) ("value" . :null)))))
@@ -2130,6 +2182,7 @@ and real input must reach the Core again."
             (reply 2 2 `(("result" . (("version" . ,(if (eq scenario 'regression) 6 3))
                                       ("value" . "{\"spaces\":[{\"id\":\"a\",\"name\":\"Fresh\",\"tabs\":[]}]}")))))
             (pcase scenario
+              ('timeout (reply 2 2 '(("error" . (("message" . "late")))) nil 2))
               ('missed-late-success
                (reply 2 2 '(("result" . (("version" . 2) ("value" . :null)))) nil 2))
               ('missed-late-error
