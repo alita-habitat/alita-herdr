@@ -391,7 +391,7 @@ for a full projection or a Settings interaction."
                                  (+ 2 (line-beginning-position)) 'face))))
   (when wide (should (search-forward (concat " · " label) nil t))))
 
-(ert-deftest herdr-layout-side-window-t43-completion ()
+(ert-deftest herdr-layout-side-window-completion ()
   "A completed turn stays in Done through title changes until RET."
   (dolist (width '(48 20))
     (with-temp-buffer
@@ -425,7 +425,7 @@ for a full projection or a Settings interaction."
         (herdr-layout-side-window-tests--check-completion
          "Final" "Idle" 'herdr-layout-side-window-idle-face wide)))))
 
-(ert-deftest herdr-layout-side-window-t43-render-parity ()
+(ert-deftest herdr-layout-side-window-render-parity ()
   "Incremental changes match full rendering through the last Agent's exit."
   (dolist (width '(48 20))
     (let ((herdr-layout-side-window-width width)
@@ -447,7 +447,7 @@ for a full projection or a Settings interaction."
                 (herdr-layout-side-window-render-agents (current-buffer) model)
                 (buffer-string))))))))))
 
-(ert-deftest herdr-layout-side-window-t43-empty-stays-intact ()
+(ert-deftest herdr-layout-side-window-empty-stays-intact ()
   "A terminal update with no Agents leaves the empty row intact."
   (with-temp-buffer
     (let* ((key (herdr-layout-side-window-tests--terminal-key
