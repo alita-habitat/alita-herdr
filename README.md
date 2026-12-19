@@ -11,7 +11,7 @@ GNU Emacs 通过 `hc connect` 连接 Herdr Core，按共享布局显示窗格，
 
 ## 终端标题和状态刷新
 
-同一存活终端的标题变化只更新 Spaces 和 Agents 中对应的可见行。Pane 自定义标题优先。状态或轮次变化会更新 Pane 标记、Agent 行、分组和计数。等待操作和报错都归入 WAITING，报错时标题行会显示 `Error:`，窄侧栏也能看到。更新立即生效，隐藏的侧栏保持隐藏。窗格增删、终端结束和工作目录变化仍走原有同步流程。
+同一存活终端只有标题发生变化时，前端只更新 Spaces 和 Agents 中对应的可见行。Pane 自定义标题优先。即使事件类型为 `title`，只要 Agent 出现、消失，或状态、轮次等字段发生变化，就会更新 Pane 标记、Agent 行、分组和计数。等待操作和报错都归入 WAITING，报错时标题行会显示 `Error:`，窄侧栏也能看到。更新立即生效，隐藏的侧栏保持隐藏。窗格增删、终端结束和工作目录变化仍走原有同步流程。
 
 - `HERDR_TEST_SELECTOR='^herdr-test-sidebar-' make test` 检查连续标题、过期事件、点击目标、状态分组、Agent 消失和重现。
 
@@ -19,32 +19,39 @@ GNU Emacs 通过 `hc connect` 连接 Herdr Core，按共享布局显示窗格，
 
 Layout 在处理事件前已复制一份可修改的状态。终端和 Agent 更新现在复用这份投影，只复制新传入的事实。用 `HERDR_TEST_SELECTOR=sidebar-title-allocation make test` 检查无关文档扩展对标题更新的分配成本。测试给文档增加 10,000 个列表元素，比较预热后一次更新额外分配的 cons 数量，要求低于两份副本的开销。
 
-在仓库根目录运行以下命令，需要 Emacs、Ghostel、`hc` 和 Python 3。三个版本共用当前测试工具，轮换启动顺序，每次启动新的 Emacs 和隔离 Core。旧版在计时后的功能断言中可能失败，脚本会继续其余轮次，最后统一返回失败。日志保存在忽略的 `evidence/` 下。
+在仓库根目录运行以下命令，需要 Emacs、Ghostel、`hc` 和 Python 3。当前版 `HEAD` 和初始提交 `8de3c28` 共用当前测试工具，轮换启动顺序，每次启动新的 Emacs 和隔离 Core。请先确保本地历史包含初始提交。旧版在计时后的功能断言中可能失败，脚本会继续其余轮次，最后统一返回失败。每次运行都会在 `evidence/` 下创建独立的日志目录。
 
 ```sh
 set -eu
 make prepare-ghostel
 mkdir -p evidence
-export HERDR_TEST_STATE_DIRECTORY="$PWD/evidence/state"
-for rev in 0e24808 8de3c28 1628016; do
-  mkdir -p "evidence/$rev"
-  git archive "$rev" src | tar -x -C "evidence/$rev"
+run=$(mktemp -d "$PWD/evidence/refresh.XXXXXX")
+echo "Logs in $run"
+export HERDR_TEST_STATE_DIRECTORY="$run/state"
+set -- HEAD 8de3c28
+for rev in "$@"; do
+  mkdir "$run/$rev"
+  git archive -o "$run/$rev.tar" "$rev" src
+  tar -xf "$run/$rev.tar" -C "$run/$rev"
 done
 failed=0
-set -- 0e24808 8de3c28 1628016
 for round in 1 2 3; do
   for rev in "$@"; do
-    emacs -Q --batch -L "evidence/$rev/src" -L test -L test/fixtures \
+    emacs -Q --batch -L "$run/$rev/src" -L test -L test/fixtures \
       -l herdr-refresh-benchmark --eval '(herdr-refresh-benchmark 80)' \
-      > "evidence/$rev-$round.log" 2>&1 || {
-        echo "检查 evidence/$rev-$round.log" >&2
+      > "$run/$rev-$round.log" 2>&1 || {
+        echo "检查 $run/$rev-$round.log" >&2
         failed=1
       }
   done
-  set -- "$2" "$3" "$1"
+  set -- "$2" "$1"
 done
 test "$failed" = 0
 ```
+
+#### 历史实验
+
+下表记录开发期间的三轮实验。`1628016` 是局部刷新中间版，`0e24808` 是当时的优化版，两者仅作历史记录，当前分支不提供这两个提交。上面的命令只复现初始版和当前版的对照。
 
 Emacs 31.1，源码加载，GC 参数 `(800000 1.0)`，Frame 80×24，三个窗格宽 24 列，高 6、6、11 行。每轮依次测两个子终端的纯文本、仅标题和混合负载。两个子终端每次输出后等待 30 ms，各输出 80 次。主终端自第一次分屏前到两个子窗格收回后，每 50 ms 输出一条编号。每组计时期间，按 60 ms 间隔向主终端发送 40 次编号输入。计时从实际调用 `herdr-app-send-terminal-input` 到主终端 Python 回执经 PTY 返回、`herdr-terminal-engine-feed` 处理完毕，不包含发送前排队和 GUI 绘制。
 
@@ -62,13 +69,13 @@ Emacs 31.1，源码加载，GC 参数 `(800000 1.0)`，Frame 80×24，三个窗�
 | 0e24808 | 标题 | 558.52 | 2 | 61.71 | 0.99 / 5.24 / 29.95 | 30.1 / 48.0 / 53.5 | 0 |
 | 0e24808 | 混合 | 702.67 | 2 | 86.13 | 1.19 / 4.54 / 42.13 | 40.1 / 54.3 / 50.7 | 0 |
 
-与局部刷新版 `1628016` 相比，最终版混合负载 CPU 中位数下降约 17%，GC 总耗时下降约 32%。输入 P95 从 5.24 ms 降到 4.54 ms，中位数从 1.11 ms 升到 1.19 ms。仅标题负载的输入最大延迟从 7.23 ms 升到 29.95 ms。混合负载三轮最长循环间隔中，GC 分别占 33.3、45.8、47.7 ms。仍有单次长停顿，三轮数据不足以判断日常输入体验。
+与局部刷新版 `1628016` 相比，当时的优化版混合负载 CPU 中位数下降约 17%，GC 总耗时下降约 32%。输入 P95 从 5.24 ms 降到 4.54 ms，中位数从 1.11 ms 升到 1.19 ms。仅标题负载的输入最大延迟从 7.23 ms 升到 29.95 ms。混合负载三轮最长循环间隔中，GC 分别占 33.3、45.8、47.7 ms。仍有单次长停顿，三轮数据不足以判断日常输入体验。
 
 三个版本都完成了三轮计时。文本和混合组按子终端核对了 80 条编号输出的顺序和次数，标题和混合组每轮均收到 160 个事件。计时后检查等待、报错、工作、完成和退出，结果如下。
 
 - 原始版 `8de3c28` 三轮都在关闭首个子窗格后等待另一窗格的最终标题时超时，未完成主终端的序列核对。
 - 局部刷新版 `1628016` 三轮均完成回收和主终端序列核对，但报错行没有显示 `Error:`，可见性断言失败。
-- 最终版 `0e24808` 三轮均通过。主终端分别收到 285、288、287 条连续编号，连接世代保持不变。共享布局、侧栏、编辑焦点和未保存内容检查均通过。
+- 当时的优化版 `0e24808` 三轮均通过。主终端分别收到 285、288、287 条连续编号，连接世代保持不变。共享布局、侧栏、编辑焦点和未保存内容检查均通过。
 
 **待本人体验**　在日常 macOS GUI 同时运行两个子 Agent，观察侧栏转动、打字回显、切窗和退出收回窗格的流畅度。批处理数据不能推算 GUI 帧率。
 
@@ -76,7 +83,11 @@ Emacs 31.1，源码加载，GC 参数 `(800000 1.0)`，Frame 80×24，三个窗�
 
 侧栏出现 `Herdr: stale` 时，画面保留上次收到的状态，Working 可能已经过期。可在 `*Messages*` 查看停滞和重试原因。前端会重新订阅终端快照、读取共享布局并重挂仍可见的存活终端，不会重跑任务或新建终端。旧连接的数据和关闭通知会被忽略。
 
-停滞判定、重试间隔与检测边界见 Vault 中的 [Herdr Emacs 项目文档《降级行为》](../docs/降级行为.md)。
+前端通常每 5 次生命周期检查（约 2.5 秒）发起一次只读 `machine.list`。同一请求连续两次观察都没有应答和有效接收进展时，前端判定同步停滞。每次观察至少间隔 10 秒，Emacs 长暂停后只计一次。订阅或重连期间暂停检测。本地重连间隔为 1 秒，WSL 为 `min(5, 1 + 连续失败次数)` 秒。
 
-- `HERDR_TEST_SELECTOR=sync-stall make test` 覆盖慢传、空闲、半帧停滞、重试失败和旧进程回调。安装 `hc` 和 Python 3 后还会运行隔离 Core 用例。
-- `make real-core` 中的 `herdr-test-app-real-core-sync-stall` 在主终端持续输出编号时暂停前端接收，由第二个连接收回两个子窗格。恢复后回放旧数据和退出通知，核对重连世代、布局版本、侧栏、终端状态、编号序列和主终端新输出、编辑焦点和未保存内容。
+若本次或上次观察有未收完的帧，缓冲区增长或完整帧计数变化可表明接收仍在推进。每个请求最多允许 4 次涉及部分帧的跨帧观察。没有部分帧时，持续的终端输出不能替代轮询应答。慢传完全停住两个观察周期或超出跨帧限额时也可能触发恢复。若轮询正常而单独一条事件流停更，此检查无法发现。
+
+新连接或新订阅的终端快照可以沿用原序号，也可以从更低序号开始。`Herdr subscribed` 仅表示终端订阅成功。此时仍显示 stale，直到 Layout 接受当前世代成功读取并解析的本地 `herdr-app` 文档，才清除提示并报告 `Herdr reconnected`。读取失败时保留上次可用的布局，`*Messages*` 记录失败原因。
+
+- `HERDR_TEST_SELECTOR=sync-stall make test` 覆盖慢传、空闲、半帧停滞、重试失败、等序号重连、文档延迟及失败、旧应答和旧进程回调。安装 `hc` 和 Python 3 后还会运行隔离 Core 用例。
+- `make real-core` 中的 `herdr-test-app-real-core-sync-stall` 在主终端持续输出编号时暂停前端接收，由第二个连接收回两个子窗格。恢复后回放旧数据和退出通知，核对重连世代、布局版本、侧栏、终端状态、编号序列和主终端新输出、编辑焦点和未保存内容。测试按连接世代记录主终端送入 `herdr-terminal-engine-feed` 的字节。重挂时只允许快照重放已经显示的连续编号，后续实时输出必须从快照末尾接续到探针报告的总数。另用 Ghostel 屏幕核对最终显示。
