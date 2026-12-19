@@ -39,6 +39,37 @@
   (expand-file-name "hc-config.toml" herdr-core-test--fixture-directory)
   "Core config copied into the isolated XDG config directory.")
 
+(defconst herdr-refresh-source
+  (expand-file-name "herdr-refresh-source.py" herdr-core-test--fixture-directory))
+
+(defun herdr-core-test-pane-addresses ()
+  "Return current Pane Host addresses."
+  (mapcar (lambda (window)
+            (plist-get (herdr-layout-pane-host-window-terminal-key window) :address))
+          (herdr-layout-pane-host-windows)))
+
+(defun herdr-core-test-start-pulses (app main)
+  "Start continuous numbered output on APP's MAIN terminal."
+  (herdr-app-send-terminal-input
+   app main (format "stty -echo; %s %s echo; stty echo\r"
+                    (shell-quote-argument (executable-find "python3"))
+                    (shell-quote-argument herdr-refresh-source))
+   'user))
+
+(defun herdr-core-test-finish-pulses (app main read-output)
+  "Stop APP's MAIN probe and check READ-OUTPUT against its final count."
+  (herdr-app-send-terminal-input app main "stop\r" 'user)
+  (herdr-core-test-wait
+   (lambda () (string-match-p "total[0-9]+!" (funcall read-output)))
+   5 "main output count")
+  (let ((text (funcall read-output)) (pos 0) (n 0))
+    (while (string-match "pulse[0-9]+" text pos)
+      (should (equal (match-string 0 text) (format "pulse%d" (cl-incf n))))
+      (setq pos (match-end 0)))
+    (should (> n 0))
+    (should (string-match-p (format "total%d!" n) text))
+    (message "Verified %d consecutive main outputs" n)))
+
 (defun herdr-core-test-set-env (environment name value)
   "Return ENVIRONMENT with NAME set to VALUE."
   (cons (concat name "=" value)

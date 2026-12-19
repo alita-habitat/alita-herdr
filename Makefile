@@ -51,7 +51,7 @@ integration-e2e: prepare-ghostel
 # Public Core checks that run without the personal Emacs configuration.
 real-core: prepare-ghostel
 	command -v hc
-	HERDR_TEST_PROFILE= HERDR_TEST_STRICT=1 HERDR_TEST_REQUIRED_COUNT=6 HERDR_TEST_SELECTOR='^herdr-test-\(transport-real-isolated-core-status\|app-real-core-ghostel-terminal-e2e\|app-real-core-visible-reattach-keeps-input\|app-real-core-last-terminal-exit-.*\|package-vc-delete-and-reinstall\)$$' \
+	HERDR_TEST_PROFILE= HERDR_TEST_STRICT=1 HERDR_TEST_REQUIRED_COUNT=8 HERDR_TEST_SELECTOR='^herdr-test-\(transport-real-isolated-core-status\|app-real-core-ghostel-terminal-e2e\|app-real-core-sync-stall\|app-real-core-split-and-collect\|app-real-core-visible-reattach-keeps-input\|app-real-core-last-terminal-exit-.*\|package-vc-delete-and-reinstall\)$$' \
 	"$(EMACS)" -Q --batch \
 		-L "$(SRC_ROOT)" \
 		-l "$(TEST_ROOT)/run-tests.el"

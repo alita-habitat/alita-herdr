@@ -32,6 +32,8 @@
   (let ((real-core
          '(herdr-test-transport-real-isolated-core-status
            herdr-test-app-real-core-ghostel-terminal-e2e
+           herdr-test-app-real-core-split-and-collect
+           herdr-test-app-real-core-sync-stall
            herdr-test-app-real-core-visible-reattach-keeps-input
            herdr-test-app-real-core-last-terminal-exit-keeps-editor
            herdr-test-app-real-core-last-terminal-exit-shows-blank-buffer

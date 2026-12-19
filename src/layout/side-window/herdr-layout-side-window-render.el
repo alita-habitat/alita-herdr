@@ -738,8 +738,8 @@ the right-aligned + keeps a fixed slot."
   (dolist (space (plist-get model :spaces))
     (herdr-layout-side-window--insert-space space width)))
 
-(defun herdr-layout-side-window--insert-agent (agent width)
-  "Insert AGENT using WIDTH."
+(defun herdr-layout-side-window--insert-agent (agent width &optional title-only)
+  "Insert AGENT using WIDTH, omitting details when TITLE-ONLY."
   (let* ((group (plist-get agent :status-group))
          (status-face (herdr-layout-side-window--status-face group))
          (base-face (and (plist-get agent :focused)
@@ -755,14 +755,16 @@ the right-aligned + keeps a fixed slot."
                                (herdr-layout-side-window-icon 'dot))
                        (append (list status-face)
                                '(herdr-layout-side-window-icon-face)))
-                 (cons (plist-get agent :title)
+                 (cons (if (equal (herdr-layout-side-window--agent-word agent) "error")
+                           (concat "Error: " (plist-get agent :title))
+                         (plist-get agent :title))
                        (and (plist-get agent :focused)
                             'herdr-layout-side-window-tab-current-face)))))
          )
     (herdr-layout-side-window--insert-row
      segments width (herdr-layout-side-window--agent-hit agent)
      right base-face t)
-    (unless (or herdr-layout-side-window--compact (<= width 22))
+    (unless (or title-only herdr-layout-side-window--compact (<= width 22))
       (let ((detail
              (concat
               (or (plist-get agent :space-name) "?")
@@ -783,8 +785,8 @@ the right-aligned + keeps a fixed slot."
          (herdr-layout-side-window--agent-hit agent)
          nil base-face nil)))))
 
-(defun herdr-layout-side-window--insert-agent-group (group width)
-  "Insert GROUP header and its Agents using WIDTH."
+(defun herdr-layout-side-window--insert-group-header (group width)
+  "Insert GROUP header using WIDTH."
   (let* ((status-face
           (herdr-layout-side-window--status-face
            (plist-get group :key)))
@@ -799,10 +801,15 @@ the right-aligned + keeps a fixed slot."
            (cons (format "  %d"
                          (length (plist-get group :agents)))
                  'herdr-layout-side-window-muted-face))))
-    (herdr-layout-side-window--insert-row
-     segments width nil nil nil nil)
-    (dolist (agent (plist-get group :agents))
-      (herdr-layout-side-window--insert-agent agent width))))
+    (let ((start (point)))
+      (herdr-layout-side-window--insert-row
+       segments width nil nil nil nil)
+      (put-text-property start (1+ start) 'herdr-agent-group
+                         (herdr-layout-side-window--group-id group)))))
+
+(defun herdr-layout-side-window--group-id (group)
+  "Identify a GROUP header by its display key and count."
+  (cons (plist-get group :key) (length (plist-get group :agents))))
 
 (defun herdr-layout-side-window--agent-word (agent)
   "Return AGENT's reported status word, lowercased, or nil."
@@ -907,8 +914,9 @@ Done; it becomes Idle when that turn is marked seen."
                        'herdr-layout-side-window-muted-face))
            width nil nil nil nil)
         (dolist (group groups)
-          (herdr-layout-side-window--insert-agent-group
-           group width))))))
+          (herdr-layout-side-window--insert-group-header group width)
+          (dolist (agent (plist-get group :agents))
+            (herdr-layout-side-window--insert-agent agent width)))))))
 
 (defun herdr-layout-side-window--insert-settings (width)
   "Insert the settings footer row using WIDTH."
@@ -927,6 +935,118 @@ Done; it becomes Idle when that turn is marked seen."
    nil nil))
 
 ;;;; Public renderers
+
+(defun herdr-layout-side-window--update-groups (model key width)
+  "Move KEY in MODEL's Agents zone, retaining other rows at WIDTH."
+  (let* ((agents (plist-get model :agents))
+         (old (plist-get herdr-layout-side-window--model :agents))
+         (groups (herdr-layout-side-window-agent-groups
+                  (herdr-layout-side-window--display-agents agents)))
+         (headers (mapcar #'herdr-layout-side-window--group-id groups)))
+    (goto-char (point-min))
+    (if (= (length old) (length agents))
+        (forward-line 1)
+      (delete-region (point) (line-beginning-position 2))
+      (herdr-layout-side-window--insert-header "Agents" (length agents) nil nil))
+    ;; Remove only the old entry (including its optional detail), obsolete
+    ;; group counts and the empty-list placeholder.
+    (while (< (point) (point-max))
+      (let ((hit (herdr-layout-side-window-hit-at-pos (point))))
+        (if (if hit
+                (equal key (plist-get hit :key))
+              (not (member (get-text-property (point) 'herdr-agent-group)
+                           headers)))
+            (delete-region (point) (line-beginning-position 2))
+          (forward-line 1))))
+    (goto-char (point-min))
+    (forward-line 1)
+    (if (null groups)
+        (herdr-layout-side-window--insert-row
+         (list (cons "  (no agents)" 'herdr-layout-side-window-muted-face))
+         width nil nil nil nil)
+      (dolist (group groups)
+        (if (equal (get-text-property (point) 'herdr-agent-group)
+                   (herdr-layout-side-window--group-id group))
+            (forward-line 1)
+          (herdr-layout-side-window--insert-group-header group width))
+        (dolist (agent (plist-get group :agents))
+          (if (equal key (plist-get agent :key))
+              (herdr-layout-side-window--insert-agent agent width)
+            (while (and (< (point) (point-max))
+                        (equal (plist-get agent :key)
+                               (plist-get (herdr-layout-side-window-hit-at-pos
+                                           (point)) :key)))
+              (forward-line 1))))))))
+
+(defun herdr-layout-side-window--patch-titles (payload)
+  "Apply title PAYLOAD to this buffer's private display model."
+  (let* ((model herdr-layout-side-window--model)
+         (key (plist-get payload :terminal-key))
+         (title (herdr-layout-side-window--display-string
+                 (plist-get payload :title) "Untitled Agent")))
+    ;; Full renders copy the model, so its Agent lists may not share cells.
+    (cl-labels ((update-agents (entry)
+                  (when-let* ((agent (herdr-layout-side-window--find-agent
+                                      entry key)))
+                    (setf (plist-get agent :title) title))))
+      (update-agents model)
+      (dolist (space (plist-get model :spaces))
+        (update-agents space)
+        (dolist (tab (plist-get space :tabs))
+          (update-agents tab))))
+    (dolist (source (plist-get payload :panes))
+      (let* ((id (plist-get source :pane-key))
+             (pane (herdr-layout-side-window--find-pane model id)))
+        (when pane
+          (let ((updated (herdr-layout-side-window--build-pane
+                          (plist-get id :machine-id) (plist-get id :space-id)
+                          (plist-get id :tab-id) source
+                          (plist-get model :active-pane-key))))
+            (setf (plist-get pane :title) (plist-get updated :title)
+                  (plist-get pane :label) (plist-get updated :label))))))
+    model))
+
+(defun herdr-layout-side-window--patch-rows (model key width)
+  "Redraw visible Pane or Agent title rows for KEY in MODEL at WIDTH."
+  (goto-char (point-min))
+  (while (< (point) (point-max))
+    (let* ((hit (get-text-property (point) herdr-layout-side-window-hit-property))
+           (pane (and (eq (plist-get hit :kind) 'pane)
+                      (herdr-layout-side-window--find-pane
+                       model (plist-get hit :key)))))
+      (cond
+       ((equal key (plist-get pane :terminal-key))
+        (delete-region (point) (line-beginning-position 2))
+        (herdr-layout-side-window--insert-pane
+         pane (herdr-layout-side-window--find-tab
+               model (plist-get pane :tab-key)) width))
+       ((and (eq (plist-get hit :kind) 'agent)
+             (equal key (plist-get hit :key))
+             (get-text-property (point) herdr-layout-side-window-row-property))
+        (delete-region (point) (line-beginning-position 2))
+        (herdr-layout-side-window--insert-agent
+         (herdr-layout-side-window--effective-agent
+          (herdr-layout-side-window--find-agent model key))
+         width t))
+       (t (forward-line 1))))))
+
+(defun herdr-layout-side-window-update-terminal (spaces agents payload model)
+  "Patch SPACES and AGENTS from PAYLOAD.  MODEL is nil for titles."
+  (dolist (buffer (list spaces agents))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (let ((inhibit-read-only t)
+              (key (plist-get payload :terminal-key))
+              (width (herdr-layout-side-window--display-width buffer))
+              (view (herdr-layout-side-window--remember-view buffer)))
+          (if (and model (eq buffer agents))
+              (herdr-layout-side-window--update-groups model key width)
+            (herdr-layout-side-window--patch-rows
+             (or model (herdr-layout-side-window--patch-titles payload))
+             key width))
+          (when model
+            (setq-local herdr-layout-side-window--model model))
+          (herdr-layout-side-window--restore-view view))))))
 
 (defun herdr-layout-side-window-render-all-spaces (buffer model)
   "Render the all-Space MODEL into BUFFER as read-only Side Window text.

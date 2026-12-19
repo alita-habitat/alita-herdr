@@ -1206,12 +1206,13 @@ passive resize batch cannot detach a still-visible active-Tab Terminal."
                    :payload (list :terminal-id terminal-id
                                   :buffers buffers)))))))
 
+;; Terminal transitions run on a private reducer snapshot.  Update its
+;; projections in place, copying only incoming Session data.
 (defun herdr-layout--projection-update-terminal
     (state key record)
   "Update STATE's stored projection with KEY and optional RECORD."
   (let* ((projection
-          (or (copy-tree
-               (herdr-layout-ui-projection state) t)
+          (or (herdr-layout-ui-projection state)
               (list :projection-version 1)))
          (entries
           (append (herdr-layout--data-get projection "terminals")
@@ -1245,7 +1246,7 @@ passive resize batch cannot detach a still-visible active-Tab Terminal."
   "Return PROJECTION with AGENT added, replaced or removed.
 PRESENT nil removes the Agent with AGENT's key.  Agent order follows the
 stable Terminal key order used by Session."
-  (let* ((projection (or (copy-tree projection t)
+  (let* ((projection (or projection
                          (list :projection-version 1)))
          (agents (append (plist-get projection :agents) nil))
          (key (and (listp agent) (plist-get agent :key)))
@@ -1289,8 +1290,7 @@ stable Terminal key order used by Session."
 (defun herdr-layout--pane-projection-update-agent
     (pane-projection agent present)
   "Return PANE-PROJECTION with AGENT added, replaced or removed."
-  (let* ((pane-projection (copy-tree pane-projection t))
-         (agents (append (plist-get pane-projection :agents) nil))
+  (let* ((agents (append (plist-get pane-projection :agents) nil))
          (key (and (listp agent) (plist-get agent :key)))
          (agents (if key
                      (cl-remove-if
@@ -1311,6 +1311,22 @@ stable Terminal key order used by Session."
                    (plist-get left :key)
                    (plist-get right :key)))))
     (plist-put pane-projection :agents agents)))
+
+(defun herdr-layout--update-pane-titles (projection key record)
+  "Update sidebar descriptors for KEY in PROJECTION from RECORD.
+Return all matching Panes, including those in folded Tabs."
+  (let ((title (plist-get record :title))
+        panes)
+    (dolist (space (plist-get projection :spaces))
+      (dolist (tab (plist-get space :tabs))
+        (dolist (pane (plist-get tab :panes))
+          (when (equal key (plist-get pane :terminal-key))
+            (setf (plist-get pane :display-title)
+                  (or (plist-get pane :title)
+                      (and (herdr-layout--nonempty-string-p title) title)
+                      (plist-get record :name)))
+            (push pane panes)))))
+    panes))
 
 (defun herdr-layout--apply-terminal-transition
     (layout state event)
@@ -1432,10 +1448,26 @@ stable Terminal key order used by Session."
               (list :kind kind
                     :terminal address
                     :seq seq))
-        (herdr-layout--align-tree state)
-        (cons state
-              (append effects
-                      (herdr-layout--sync-effects layout state))))))))
+        (if (and (memq kind '(title status turn))
+                 (herdr-layout-ui-pane-projection state)
+                 (equal (plist-get terminal :terminal-key) key)
+                 (eq (plist-get terminal :state) 'live)
+                 (eq (plist-get normalized :state) 'live)
+                 (equal (plist-get terminal :display-cwd)
+                        (plist-get normalized :display-cwd)))
+            (let ((panes (herdr-layout--update-pane-titles
+                          (herdr-layout-ui-pane-projection state) key record)))
+              (cons state
+                    (herdr-layout--layout-effects
+                     layout
+                     (list (list :kind 'local :handler 'layout/sync-side-window
+                                 :payload (list :terminal-key key :kind kind
+                                                :panes panes
+                                                :title (plist-get record :title)))))))
+          (herdr-layout--align-tree state)
+          (cons state
+                (append effects
+                        (herdr-layout--sync-effects layout state)))))))))
 
 (defun herdr-layout--projection-document
     (projection machine name)
@@ -2883,9 +2915,7 @@ success."
      (herdr-layout--sync-file-tree-ui
       layout (plist-get (plist-get effect :payload) :frame)))
     ('layout/sync-side-window
-     (dolist (frame (frame-list))
-       (when (herdr-layout--active-frame-p frame)
-         (herdr-layout-side-window-sync-frame layout frame))))
+     (herdr-layout--sync-side-windows layout (plist-get effect :payload)))
     ('layout/remove-legacy-space-tabs
      (herdr-layout--remove-legacy-space-tabs))
     ('layout/sync-pane-host
@@ -2995,10 +3025,8 @@ processing a file-tree or terminal-cleanup event."
         layout (plist-get payload :frame))))
     (herdr-runtime-register-local-effect
      runtime 'layout/sync-side-window
-     (lambda (_runtime _payload)
-       (dolist (frame (frame-list))
-         (when (herdr-layout--active-frame-p frame)
-           (herdr-layout-side-window-sync-frame layout frame)))))
+     (lambda (_runtime payload)
+       (herdr-layout--sync-side-windows layout payload)))
     (herdr-runtime-register-local-effect
      runtime 'layout/remove-legacy-space-tabs
      (lambda (_runtime _payload)
@@ -3783,6 +3811,11 @@ record width and the saved or default height split."
          (settings-buffer
           (herdr-layout--ensure-side-window-buffer record 'settings)))
     (herdr-layout-side-window-render-all-spaces spaces-buffer model)
+    (with-current-buffer spaces-buffer
+      (setq-local header-line-format
+                  (when (eq (herdr-layout-ui-connection-state
+                             (herdr-layout-ui-state layout)) 'lost)
+                    " Herdr: stale")))
     (herdr-layout-side-window-render-agents agents-buffer model)
     (herdr-layout-side-window-render-settings settings-buffer)
     (dolist (buffer (list spaces-buffer agents-buffer settings-buffer))
@@ -3866,6 +3899,23 @@ rendering preserve FRAME's selected window."
                          :width (window-total-width window)))
                   window)
               (herdr-layout--side-window-hide layout frame))))))))
+
+(defun herdr-layout--sync-side-windows (layout payload)
+  "Apply committed LAYOUT sidebar changes described by PAYLOAD."
+  (let ((key (plist-get payload :terminal-key)))
+    (dolist (frame (frame-list))
+      (when (herdr-layout--active-frame-p frame)
+        (if (not key)
+            (herdr-layout-side-window-sync-frame layout frame)
+          (let ((record (herdr-layout--side-window-record
+                         (herdr-layout-frame-view layout frame))))
+            (when (and (plist-get record :visible)
+                       (not (plist-get record :manual-hidden)))
+              (herdr-layout-side-window-update-terminal
+               (plist-get record :buffer) (plist-get record :agents-buffer)
+               payload
+               (unless (eq (plist-get payload :kind) 'title)
+                 (herdr-layout--side-window-model layout frame))))))))))
 
 (defun herdr-layout-side-window-sync-frame (layout frame)
   "Synchronize LAYOUT's Side Window with FRAME's selected Tab."

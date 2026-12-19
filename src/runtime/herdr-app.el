@@ -66,6 +66,12 @@
 (defconst herdr-app-lifecycle-interval 0.5
   "Seconds between App lifecycle supervisor ticks.")
 
+(defconst herdr-app-sync-check-interval 10.0
+  "Seconds per unanswered poll observation, matching the RPC timeout.")
+
+(defconst herdr-app-sync-crossing-limit 4
+  "Allow two pairs of checks for segmented backlog per unanswered poll.")
+
 (defconst herdr-app-pane-transaction-recovery-delay 10.0
   "Seconds before the supervisor reads back an unresolved Pane transaction.
 The existing App supervisor performs the read; no per-Pane timer exists.")
@@ -2367,6 +2373,11 @@ pending flag remains set and is consumed by a later supervisor tick."
                      (herdr-app-machine-list-in-flight app)
                      (list
                       :request-id request-id
+                      :observed-at (float-time)
+                      :crossings 0
+                      :frames (herdr-transport-frames-consumed transport)
+                      :partial-size (length (herdr-transport-receive-buffer transport))
+                      :suspect nil
                       :connection-generation
                       (herdr-transport-connection-generation
                        transport)
@@ -2678,7 +2689,12 @@ Return the delay in seconds, or nil when automatic reconnect is disabled."
   "Deliver transport ingress VALUE from TRANSPORT through APP BINDING-ID."
   (when (and app
              (eq app herdr-app--instance)
-             (eq transport (herdr-app-transport app)))
+             (eq transport (herdr-app-transport app))
+             ;; Reject retired control callbacks before touching poll or
+             ;; retry state, including close/error outside Runtime dispatch.
+             (or (not (and (listp value) (plist-get value :generation)))
+                 (equal (plist-get value :generation)
+                        (herdr-transport-connection-generation transport))))
     (let* ((runtime (herdr-app-runtime app))
            (generation
             (or (and (listp value) (plist-get value :generation))
@@ -2821,7 +2837,10 @@ Return non-nil only after the fresh snapshot commits successfully."
                           (=
                            generation
                            (herdr-app-lifecycle-generation app)))
-                       (herdr-app--mark-subscription-failure app err))
+                       (herdr-app--mark-subscription-failure app err)
+                       ;; Preserve the RPC cause for the supervisor diagnostic.
+                       (when (herdr-app-reconnect-in-flight app)
+                         (signal (car err) (cdr err))))
                      nil))
                 (when (eq (herdr-app-machine-list-in-flight app)
                           machine-bootstrap)
@@ -2923,6 +2942,7 @@ Terminal attachments retain their engine/view for later reattach."
     (let* ((session (herdr-app-session app))
            (transport (herdr-app-transport app))
            (generation (herdr-app-lifecycle-generation app))
+           (previous-error (herdr-app-last-reconnect-error app))
            (connected
             (eq (herdr-transport-state transport) 'connected)))
       (setf (herdr-app-reconnect-in-flight app) t)
@@ -2981,6 +3001,10 @@ Terminal attachments retain their engine/view for later reattach."
                    generation
                    (herdr-app-lifecycle-generation app))
                   (not (herdr-app-disconnect-requested-p app)))
+               (when (or (zerop (herdr-app-reconnect-failures app))
+                         (not (equal err previous-error)))
+                 (message "Herdr: state stale, retrying after %s"
+                          (error-message-string err)))
                (setf (herdr-app-last-reconnect-error app) err
                      (herdr-app-reconnect-failures app)
                      (1+ (herdr-app-reconnect-failures app)))
@@ -3016,6 +3040,44 @@ intent.  A Session read already in flight is left untouched."
          (plist-get pending :machine-id)
          (plist-get pending :space-id))))))
 
+(defun herdr-app--check-sync-progress (app)
+  "Use APP's outstanding read-only poll to detect a silent connection."
+  (let ((flight (herdr-app-machine-list-in-flight app))
+        (transport (herdr-app-transport app)))
+    (when (and flight (herdr-app-ever-connected-p app)
+               (not (herdr-app-subscription-in-flight app))
+               (not (herdr-app-reconnect-in-flight app))
+               (eq (herdr-transport-state transport) 'connected)
+               (equal (plist-get flight :connection-generation)
+                      (herdr-transport-connection-generation transport))
+               (>= (- (float-time) (plist-get flight :observed-at))
+                   herdr-app-sync-check-interval))
+      ;; Require a separate confirmation after a busy or suspended Emacs.
+      (let* ((size (length (herdr-transport-receive-buffer transport)))
+             (frames (herdr-transport-frames-consumed transport))
+             (previous (plist-get flight :partial-size))
+             (crossed (/= frames (plist-get flight :frames)))
+             ;; Count transitions involving a partial frame, even when
+             ;; consecutive prefixes have identical lengths.  Once exhausted,
+             ;; alternating short reads and frame completions cannot keep
+             ;; extending this poll.  Complete frames alone buy no time.
+             (partial (or (> size 0) (> previous 0)))
+             (crossings (if (and crossed partial)
+                            (1+ (plist-get flight :crossings))
+                          (plist-get flight :crossings)))
+             (progress (and partial (<= crossings herdr-app-sync-crossing-limit)
+                            (or crossed (> size previous)))))
+        (if (or progress (not (plist-get flight :suspect)))
+            (setf (plist-get flight :observed-at) (float-time)
+                  (plist-get flight :crossings) crossings
+                  (plist-get flight :frames) frames
+                  (plist-get flight :partial-size) size
+                  (plist-get flight :suspect) (not progress))
+          (let ((reason "Sync stalled: machine.list unanswered"))
+            (message "Herdr: %s. State is stale, reconnecting" reason)
+            (herdr-transport-lost transport reason)
+            (herdr-transport-stop transport)))))))
+
 (defun herdr-app-lifecycle-tick (app)
   "Run APP's sole lifecycle tick and return the updated tick count.
 Connection retries are due-time based.  A connected Session with a pending
@@ -3033,6 +3095,7 @@ resync uses the same protected subscription entry as explicit connects."
               (zerop
                (mod (herdr-app-supervisor-tick-count app) 5))
             (setf (herdr-app-machine-poll-pending-p app) t))
+          (herdr-app--check-sync-progress app)
           (herdr-app--recover-pending-space-creates app)
           (herdr-app--recover-pane-transactions app)
           (cond
@@ -3044,9 +3107,9 @@ resync uses the same protected subscription entry as explicit connects."
                   (float-time)
                   (herdr-app-reconnect-not-before app))))
             (herdr-app--supervisor-reconnect-attempt app))
-           ((eq (herdr-transport-state
-                 (herdr-app-transport app))
-                'connected)
+           ((and (not (herdr-app-reconnect-pending-p app))
+                 (eq (herdr-transport-state (herdr-app-transport app))
+                     'connected))
             (herdr-app-subscribe-if-needed app)))
           (when
               (and

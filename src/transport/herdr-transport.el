@@ -117,6 +117,7 @@
   callback-ports
   process
   receive-buffer
+  (frames-consumed 0)
   phase
   pending-requests
   next-request-id
@@ -526,6 +527,7 @@ The operation is idempotent for an already-lost transport."
   "Handle process EVENT for the attached Herdr transport."
   (let ((transport (process-get process 'herdr-transport)))
     (when (and transport
+               (eq process (herdr-transport-process transport))
                (not (herdr-transport-stop-requested transport))
                (string-match-p
                 "\\(?:closed\\|finished\\|exited\\|signal\\|failed\\|deleted\\|connection\\)"
@@ -655,10 +657,13 @@ The operation is idempotent for an already-lost transport."
             (setq complete nil)
           (let ((payload
                  (substring pending herdr-transport-frame-header-size total)))
-            (setq pending (substring pending total))
-            (herdr-transport--dispatch-frame
-             transport channel kind payload)))))
-    (setf (herdr-transport-receive-buffer transport) pending)))
+            ;; A handler may pump process output.  Publish the unread
+            ;; suffix first, then resume from whatever nested feeds left.
+            (setf (herdr-transport-receive-buffer transport)
+                  (substring pending total))
+            (cl-incf (herdr-transport-frames-consumed transport))
+            (herdr-transport--dispatch-frame transport channel kind payload)
+            (setq pending (herdr-transport-receive-buffer transport))))))))
 
 (defun herdr-transport--set-hello (transport reply)
   "Accept HELLO REPLY and switch TRANSPORT to framed mode."
@@ -721,7 +726,9 @@ The operation is idempotent for an already-lost transport."
 
 (defun herdr-transport--process-filter (process chunk)
   "Feed CHUNK from PROCESS without escaping the process filter."
-  (when-let* ((transport (process-get process 'herdr-transport)))
+  (when-let* ((transport (process-get process 'herdr-transport))
+              ((eq process (herdr-transport-process transport)))
+              ((memq (herdr-transport-state transport) '(connecting connected))))
     (condition-case err
         (herdr-transport-feed transport chunk)
       (error

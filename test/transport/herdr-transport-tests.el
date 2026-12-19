@@ -95,6 +95,41 @@
     (should (= 0 (herdr-transport-early-frame-count transport 7)))
     (should (= 9 (plist-get (car frames-9) :channel)))))
 
+(ert-deftest herdr-test-transport-reentrant-feed-preserves-wire-order ()
+  "A third pane callback can receive more bytes before it returns."
+  (let* ((split (herdr-transport-frame-encode 7 0 "pane-3"))
+         (output (herdr-transport-frame-encode 9 0 "main"))
+         (tail (herdr-transport-frame-encode 7 0 "continued"))
+         (wire (concat split output tail))
+         (expected '((7 "pane-3") (9 "main") (7 "continued"))))
+    (dolist (mode '(whole segmented nested))
+      (dolist (cut (if (eq mode 'whole) (list (length tail))
+                     (cons (1- (length tail)) (number-sequence 0 (- (length tail) 2)))))
+        (ert-info ((format "delivery=%s tail bytes=%d" mode cut))
+          (let* ((transport (herdr-test-transport--framed))
+                 (prefix (substring tail 0 cut))
+                 (nested (eq mode 'nested))
+                 (seen nil)
+                 (handler
+                  (lambda (source frame)
+                    (push (list (plist-get frame :channel)
+                                (plist-get frame :payload)) seen)
+                    (when nested
+                      (setq nested nil)
+                      (herdr-transport-feed source prefix)))))
+            (dolist (channel '(7 9))
+              (herdr-transport-register-channel transport channel handler t))
+            (if (eq mode 'whole)
+                (herdr-transport-feed transport wire)
+              (herdr-transport-feed transport (concat split output))
+              (when (eq mode 'segmented)
+                (herdr-transport-feed transport prefix))
+              (should (equal prefix (herdr-transport-receive-buffer transport)))
+              (should (equal (reverse seen) (butlast expected)))
+              (herdr-transport-feed transport (substring tail cut)))
+            (should (equal (reverse seen) expected))
+            (should (equal "" (herdr-transport-receive-buffer transport)))))))))
+
 (ert-deftest herdr-test-transport-codec-validates-header-and-kinds ()
   "Codec stores the exact little-endian header and exposes every kind."
   (let* ((payload "hello\e[31m")
@@ -207,14 +242,35 @@
       (should (eq (herdr-transport-request-status request) 'timeout))
       (should (= 0 (herdr-transport-pending-count transport))))))
 
+(defun herdr-test-transport--fake-hc ()
+  "Return the platform-specific fake hc executable."
+  (expand-file-name
+   (if (eq system-type 'windows-nt)
+       "test/fixtures/fake-hc-connect.cmd"
+     "test/fixtures/fake-hc-connect.sh")
+   (herdr-test-transport--project-root)))
+
+(ert-deftest herdr-test-transport-sync-stall-retired-process ()
+  "Late data and EOF from a retired process cannot affect the new stream."
+  (let ((fake (herdr-test-transport--fake-hc))
+        (transport (herdr-transport-create 'retired)))
+    (unwind-protect
+        (progn
+          (herdr-transport-start transport :hc-path fake :timeout 3)
+          (let* ((old (herdr-transport-process transport))
+                 (filter (process-filter old))
+                 (sentinel (process-sentinel old)))
+            (herdr-transport-stop transport)
+            (herdr-transport-start transport :hc-path fake :timeout 3)
+            (funcall filter old "late")
+            (should (string-empty-p (herdr-transport-receive-buffer transport)))
+            (funcall sentinel old "finished\n")
+            (should (eq 'connected (herdr-transport-state transport)))))
+      (herdr-transport-stop transport))))
+
 (ert-deftest herdr-test-transport-reader-eof-fails-request-and-streams ()
   "Reader EOF fails pending requests, marks loss and notifies every stream."
-  (let* ((fake
-          (expand-file-name
-           (if (eq system-type 'windows-nt)
-               "test/fixtures/fake-hc-connect.cmd"
-             "test/fixtures/fake-hc-connect.sh")
-           (herdr-test-transport--project-root)))
+  (let* ((fake (herdr-test-transport--fake-hc))
          (transport (herdr-transport-create 'eof-test))
          (closed-events nil)
          (lost-frames nil)
