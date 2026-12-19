@@ -903,23 +903,57 @@ Done; it becomes Idle when that turn is marked seen."
                        'agents))
           (herdr-layout-side-window-redraw buffer))))))
 
-(defun herdr-layout-side-window--insert-agents (model width)
-  "Insert MODEL's current Agents zone using WIDTH."
-  (let ((agents (plist-get model :agents)))
-    (herdr-layout-side-window--insert-header
-     "Agents" (length agents) nil nil)
-    (let ((groups
-           (herdr-layout-side-window-agent-groups
-            (herdr-layout-side-window--display-agents agents))))
-      (if (null groups)
-          (herdr-layout-side-window--insert-row
-           (list (cons "  (no agents)"
-                       'herdr-layout-side-window-muted-face))
-           width nil nil nil nil)
-        (dolist (group groups)
-          (herdr-layout-side-window--insert-group-header group width)
-          (dolist (agent (plist-get group :agents))
-            (herdr-layout-side-window--insert-agent agent width)))))))
+(defun herdr-layout-side-window--prune-agent-rows (key groups)
+  "Remove KEY's rows, stale headers and the placeholder before merging GROUPS."
+  (let ((headers (mapcar #'herdr-layout-side-window--group-id groups))
+        (start (point)))
+    (while (< (point) (point-max))
+      (let ((hit (herdr-layout-side-window-hit-at-pos (point))))
+        (if (if hit
+                (equal key (plist-get hit :key))
+              (not (member (get-text-property (point) 'herdr-agent-group)
+                           headers)))
+            (delete-region (point) (line-beginning-position 2))
+          (forward-line 1))))
+    (goto-char start)))
+
+(defun herdr-layout-side-window--insert-agent-group (group width key)
+  "Insert GROUP at WIDTH or reuse its unchanged rows when patching KEY."
+  (if (and key (equal (get-text-property (point) 'herdr-agent-group)
+                      (herdr-layout-side-window--group-id group)))
+      (forward-line 1)
+    (herdr-layout-side-window--insert-group-header group width))
+  (dolist (agent (plist-get group :agents))
+    (let ((agent-key (plist-get agent :key)))
+      (if (or (null key) (equal key agent-key))
+          (herdr-layout-side-window--insert-agent agent width)
+        ;; Skip both the existing title and its optional detail row.
+        (while (and (< (point) (point-max))
+                    (equal agent-key
+                           (plist-get (herdr-layout-side-window-hit-at-pos
+                                       (point)) :key)))
+          (forward-line 1))))))
+
+(defun herdr-layout-side-window--insert-agents (model width &optional key)
+  "Render MODEL's Agents at WIDTH, retaining unrelated rows when patching KEY."
+  (let* ((agents (plist-get model :agents))
+         (old (and key (plist-get herdr-layout-side-window--model :agents)))
+         (count (length agents)))
+    (unless (and key (null old) (null agents))
+      (goto-char (point-min))
+      (if (and key (= count (length old)))
+          (forward-line 1)
+        (when key (delete-region (point) (line-beginning-position 2)))
+        (herdr-layout-side-window--insert-header "Agents" count nil nil))
+      (let ((groups (herdr-layout-side-window-agent-groups
+                     (herdr-layout-side-window--display-agents agents))))
+        (when key (herdr-layout-side-window--prune-agent-rows key groups))
+        (if (null groups)
+            (herdr-layout-side-window--insert-row
+             (list (cons "  (no agents)" 'herdr-layout-side-window-muted-face))
+             width nil nil nil nil)
+          (dolist (group groups)
+            (herdr-layout-side-window--insert-agent-group group width key)))))))
 
 (defun herdr-layout-side-window--insert-settings (width)
   "Insert the settings footer row using WIDTH."
@@ -938,48 +972,6 @@ Done; it becomes Idle when that turn is marked seen."
    nil nil))
 
 ;;;; Public renderers
-
-(defun herdr-layout-side-window--update-groups (model key width)
-  "Move KEY in MODEL's Agents zone, retaining other rows at WIDTH."
-  (let* ((agents (plist-get model :agents))
-         (old (plist-get herdr-layout-side-window--model :agents))
-         (groups (herdr-layout-side-window-agent-groups
-                  (herdr-layout-side-window--display-agents agents)))
-         (headers (mapcar #'herdr-layout-side-window--group-id groups)))
-    (goto-char (point-min))
-    (if (= (length old) (length agents))
-        (forward-line 1)
-      (delete-region (point) (line-beginning-position 2))
-      (herdr-layout-side-window--insert-header "Agents" (length agents) nil nil))
-    ;; Remove only the old entry (including its optional detail), obsolete
-    ;; group counts and the empty-list placeholder.
-    (while (< (point) (point-max))
-      (let ((hit (herdr-layout-side-window-hit-at-pos (point))))
-        (if (if hit
-                (equal key (plist-get hit :key))
-              (not (member (get-text-property (point) 'herdr-agent-group)
-                           headers)))
-            (delete-region (point) (line-beginning-position 2))
-          (forward-line 1))))
-    (goto-char (point-min))
-    (forward-line 1)
-    (if (null groups)
-        (herdr-layout-side-window--insert-row
-         (list (cons "  (no agents)" 'herdr-layout-side-window-muted-face))
-         width nil nil nil nil)
-      (dolist (group groups)
-        (if (equal (get-text-property (point) 'herdr-agent-group)
-                   (herdr-layout-side-window--group-id group))
-            (forward-line 1)
-          (herdr-layout-side-window--insert-group-header group width))
-        (dolist (agent (plist-get group :agents))
-          (if (equal key (plist-get agent :key))
-              (herdr-layout-side-window--insert-agent agent width)
-            (while (and (< (point) (point-max))
-                        (equal (plist-get agent :key)
-                               (plist-get (herdr-layout-side-window-hit-at-pos
-                                           (point)) :key)))
-              (forward-line 1))))))))
 
 (defun herdr-layout-side-window--patch-titles (payload)
   "Apply title PAYLOAD to this buffer's private display model."
@@ -1043,7 +1035,7 @@ Done; it becomes Idle when that turn is marked seen."
               (width (herdr-layout-side-window--display-width buffer))
               (view (herdr-layout-side-window--remember-view buffer)))
           (if (and model (eq buffer agents))
-              (herdr-layout-side-window--update-groups model key width)
+              (herdr-layout-side-window--insert-agents model width key)
             (herdr-layout-side-window--patch-rows
              (or model (herdr-layout-side-window--patch-titles payload))
              key width))

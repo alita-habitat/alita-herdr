@@ -148,7 +148,11 @@
                             (should (memq face (flatten-tree
                                                 (get-text-property
                                                  (+ 2 (line-beginning-position)) 'face))))
-                            (should (eq (and (string-match-p "Done" (buffer-string)) t)
+                            (should (string-match-p
+                                     (if (eq face 'herdr-layout-side-window-done-face)
+                                         "DONE  1" "IDLE  1")
+                                     (buffer-string)))
+                            (should (eq (and (string-match-p " · Done" (buffer-string)) t)
                                         (and (> herdr-layout-side-window-width 22)
                                              (eq face 'herdr-layout-side-window-done-face)))))))
               (herdr-test-sidebar-start app)

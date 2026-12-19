@@ -365,6 +365,101 @@ for a full projection or a Settings interaction."
           (should-not
            (plist-get (herdr-layout-ui-projection after) :agents)))))))
 
+(defun herdr-layout-side-window-tests--turn-model (key status title)
+  "Project one turn of KEY with STATUS and TITLE, or no Agent for nil STATUS."
+  (let ((fixture (herdr-layout-side-window-tests--fixture)))
+    (herdr-layout-side-window-model
+     (nth 0 fixture) (nth 1 fixture) (nth 2 fixture)
+     (when status
+       (list (plist-put (herdr-layout-side-window-tests--agent
+                         (plist-get key :core-id) (plist-get key :address)
+                         title status)
+                        :turn 7)))
+     (nth 4 fixture))))
+
+(defun herdr-layout-side-window-tests--check-completion (title label face wide)
+  "Check TITLE under LABEL with FACE and details only when WIDE."
+  (goto-char (point-min))
+  (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+    (should (string-match-p (concat (upcase label) "  1") text))
+    (should-not (string-match-p (if (equal label "Done") "IDLE" "DONE") text))
+    (should (eq wide (and (string-match-p " · " text) t))))
+  (search-forward (upcase label))
+  (forward-line 1)
+  (should (search-forward title (line-end-position) t))
+  (should (memq face (ensure-list (get-text-property
+                                 (+ 2 (line-beginning-position)) 'face))))
+  (when wide (should (search-forward (concat " · " label) nil t))))
+
+(ert-deftest herdr-layout-side-window-t43-completion ()
+  "A completed turn stays in Done through title changes until RET."
+  (dolist (width '(48 20))
+    (with-temp-buffer
+      (let* ((herdr-layout-side-window-width width)
+             (key (herdr-layout-side-window-tests--terminal-key
+                   "core-test" "/dev/term-a1"))
+             (payload (list :terminal-key key))
+             (wide (> width 22)))
+        (herdr-layout-side-window-render-agents
+         (current-buffer)
+         (herdr-layout-side-window-tests--turn-model key "working" "Build"))
+        (setq-local herdr-layout-buffer-role 'side-window
+                    herdr-layout-side-window-dispatch-function #'ignore)
+        (herdr-layout-side-window-update-terminal
+         nil (current-buffer) payload
+         (herdr-layout-side-window-tests--turn-model key "idle" "Build"))
+        (dolist (title '("Build" "First" "Final"))
+          (unless (equal title "Build")
+            (let ((header-end (save-excursion
+                                (goto-char (point-min))
+                                (line-beginning-position 3))))
+              (let ((before-change-functions
+                     (list (lambda (start _end) (should (>= start header-end))))))
+                (herdr-layout-side-window-update-terminal
+                 nil (current-buffer) (list :terminal-key key :title title) nil))))
+          (herdr-layout-side-window-tests--check-completion
+           title "Done" 'herdr-layout-side-window-done-face wide))
+        (goto-char (herdr-layout-side-window-tests--line-position
+                    (current-buffer) "Final"))
+        (herdr-layout-side-window-agents-ret)
+        (herdr-layout-side-window-tests--check-completion
+         "Final" "Idle" 'herdr-layout-side-window-idle-face wide)))))
+
+(ert-deftest herdr-layout-side-window-t43-render-parity ()
+  "Incremental changes match full rendering through the last Agent's exit."
+  (dolist (width '(48 20))
+    (let ((herdr-layout-side-window-width width)
+          (key (herdr-layout-side-window-tests--terminal-key
+                "core-test" "/dev/term-a2")))
+      (with-temp-buffer
+        (herdr-layout-side-window-render-agents
+         (current-buffer)
+         (herdr-layout-side-window-tests--turn-model key nil nil))
+        (dolist (status '(nil "working" "blocked" "error" "idle" nil))
+          (let ((model (herdr-layout-side-window-tests--turn-model
+                        key status "Build")))
+            (herdr-layout-side-window-update-terminal
+             nil (current-buffer) (list :terminal-key key) model)
+            (should
+             (equal-including-properties
+              (buffer-string)
+              (with-temp-buffer
+                (herdr-layout-side-window-render-agents (current-buffer) model)
+                (buffer-string))))))))))
+
+(ert-deftest herdr-layout-side-window-t43-empty-stays-intact ()
+  "A terminal update with no Agents leaves the empty row intact."
+  (with-temp-buffer
+    (let* ((key (herdr-layout-side-window-tests--terminal-key
+                 "core-test" "/dev/term-a2"))
+           (model (herdr-layout-side-window-tests--turn-model key nil nil)))
+      (herdr-layout-side-window-render-agents (current-buffer) model)
+      (should (string-match-p "(no agents)" (buffer-string)))
+      (let ((tick (buffer-chars-modified-tick)))
+        (herdr-layout-side-window-update-terminal
+         nil (current-buffer) (list :terminal-key key) model)
+        (should (= tick (buffer-chars-modified-tick)))))))
+
 (ert-deftest herdr-layout-side-window-done-becomes-idle-when-seen ()
   "A finished unseen turn is Done; marking it seen makes it Idle."
   (let* ((key (herdr-layout-side-window-tests--terminal-key

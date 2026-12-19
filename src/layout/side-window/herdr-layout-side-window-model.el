@@ -743,7 +743,7 @@ Agent.  The function reads no buffer/window state and has no side effects."
 (defun herdr-layout-side-window-agent-groups (agents)
   "Return AGENTS grouped by status in stable display order.
 The result is a list of (:key KEY :label LABEL :known BOOL :agents LIST).
-Known groups always come first in Working/Waiting/Idle order; unknown
+Known groups come first in Working/Waiting/Done/Idle order; unknown
 status groups follow alphabetically.  Agent order inside a group follows
 the projection order."
   (let ((table (make-hash-table :test #'equal))
@@ -751,8 +751,11 @@ the projection order."
     (dolist (agent (append agents nil))
       (let* ((group
               (herdr-layout-side-window--status-group
-               (or (plist-get agent :status-word)
-                   (plist-get agent :status))))
+               ;; Seen state can override the reported completion word.
+               (pcase (plist-get agent :status-group)
+                 ((and (or 'done 'idle) effective) effective)
+                 (_ (or (plist-get agent :status-word)
+                        (plist-get agent :status))))))
              (key (plist-get group :key)))
         (unless (gethash key table)
           (puthash key (list :key key
