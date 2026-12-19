@@ -392,6 +392,91 @@
             (should-not (herdr-app-pane-transaction-active app))))
       (herdr-app-stop))))
 
+(ert-deftest herdr-test-app-pane-read-error-releases-queue ()
+  "A failed read must spare the split and unblock close."
+  (herdr-test-pane-lifecycle--unresolved-read 'error))
+
+(ert-deftest herdr-test-app-pane-hung-read-releases-queue ()
+  "Unanswered reads have a finite budget even while connected."
+  (herdr-test-pane-lifecycle--unresolved-read 'hang))
+
+(defun herdr-test-pane-lifecycle--unresolved-read (scenario)
+  "Queue a close behind a split with an unresolved read in SCENARIO."
+  (let* ((app (herdr-app-start 'pane-read-session 'pane-read-layout))
+         (session (herdr-test-pane-lifecycle--ready app))
+         (calls nil) (requests nil) (next-id 250)
+         (now (float-time))
+         (native-comp-enable-subr-trampolines nil)
+         (raw (herdr-test-pane-lifecycle--document
+               (list (herdr-test-pane-lifecycle--block "pane-a" "terminal-a")
+                     (herdr-test-pane-lifecycle--block "pane-b" "terminal-b")))))
+    (unwind-protect
+        (progn
+          (setf (herdr-app-lifecycle-running-p app) t)
+          (herdr-test-pane-lifecycle--index-terminal session "terminal-b")
+          (herdr-test-pane-lifecycle--load session raw 3)
+          (herdr-test-pane-lifecycle--with-fake
+              calls requests next-id
+            (cl-letf (((symbol-function 'float-time) (lambda (&optional _) now)))
+              (herdr-app-pane-split app "right" (herdr-test-pane-lifecycle--pane-key "pane-a"))
+              (herdr-app-pane-close app (herdr-test-pane-lifecycle--pane-key "pane-b"))
+              (cl-incf now 11)
+              (herdr-app-lifecycle-tick app)
+              (let ((read (herdr-test-pane-lifecycle--request requests "doc.get")))
+                (should read)
+                (if (eq scenario 'error)
+                    (herdr-test-pane-lifecycle--reply-error session read)
+                  (dotimes (_ 3)
+                    (cl-incf now 16)
+                    (herdr-app-lifecycle-tick app))
+                  (should (= 3 (cl-count "doc.get" (herdr-test-pane-lifecycle--methods calls)
+                                         :test #'equal)))))
+              (herdr-app-lifecycle-tick app)
+              (should-not (member "terminal.kill" (herdr-test-pane-lifecycle--methods calls)))
+              (should (= 2 (cl-count "doc.set" (herdr-test-pane-lifecycle--methods calls)
+                                     :test #'equal)))
+              ;; A late error for the split must not fail the queued close.
+              (herdr-test-pane-lifecycle--reply-error session (car (last requests)))
+              (herdr-test-pane-lifecycle--reply-set
+               session (herdr-test-pane-lifecycle--request requests "doc.set") 4)
+              (should (= 1 (cl-count "terminal.kill" (herdr-test-pane-lifecycle--methods calls)
+                                     :test #'equal))))))
+      (herdr-app-stop))))
+
+(ert-deftest herdr-test-app-pane-notification-before-conflict-retries ()
+  "Reading a concurrent edit before CAS rejection must preserve one retry."
+  (let* ((app (herdr-app-start 'pane-race-session 'pane-race-layout))
+         (session (herdr-test-pane-lifecycle--ready app))
+         (calls nil) (requests nil) (next-id 250)
+         (raw (herdr-test-pane-lifecycle--document
+               (list (herdr-test-pane-lifecycle--block "pane-a" "terminal-a")))))
+    (unwind-protect
+        (progn
+          (herdr-test-pane-lifecycle--load session raw 3)
+          (herdr-test-pane-lifecycle--with-fake
+              calls requests next-id
+            (herdr-app-pane-split app "right" (herdr-test-pane-lifecycle--pane-key "pane-a"))
+            (let ((first (herdr-test-pane-lifecycle--request requests "doc.set")))
+              (herdr-session-handle-notification
+               session '(("method" . "event")
+                         ("params" . (("seq" . 2) ("type" . "doc")
+                                      ("data" . (("name" . "herdr-app") ("version" . 4))))))
+               '(:connection-generation 1 :subscription-epoch 1))
+              (let ((read (herdr-test-pane-lifecycle--request requests "doc.get")))
+                (should read)
+                (herdr-test-pane-lifecycle--reply-get session read raw 4))
+              (should-not (member "terminal.kill" (herdr-test-pane-lifecycle--methods calls)))
+              (herdr-test-pane-lifecycle--reply-conflict session first)
+              (herdr-test-pane-lifecycle--reply-get
+               session (herdr-test-pane-lifecycle--request requests "doc.get") raw 4)
+              (let ((retry (herdr-test-pane-lifecycle--request requests "doc.set")))
+                (should (= 4 (herdr-test-pane-lifecycle--request-version retry)))
+                (herdr-test-pane-lifecycle--reply-set session retry 5))
+              (should (= 2 (cl-count "doc.set" (herdr-test-pane-lifecycle--methods calls)
+                                     :test #'equal)))
+              (should-not (member "terminal.kill" (herdr-test-pane-lifecycle--methods calls))))))
+      (herdr-app-stop))))
+
 (ert-deftest herdr-test-app-pane-split-read-timeout-preserves-terminal ()
   "A lost write reply followed by a read timeout leaves the split intact."
   (let* ((app (herdr-app-start 'pane-timeout-session 'pane-timeout-layout))

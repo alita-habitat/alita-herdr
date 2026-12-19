@@ -1310,8 +1310,9 @@ the authoritative document containing it is loaded."
 
 (defun herdr-app--finish-pane-transaction (app result &optional error)
   "Finish APP's active Pane transaction with RESULT.
-RESULT is `accepted' or `failed'.  An accepted split focuses the new Pane; an
-accepted explicit close kills its Terminal only after document acceptance.
+RESULT is `accepted', `uncertain' or `failed'.  Uncertain outcomes leave
+Terminals alone.  An accepted split focuses the new Pane.  An accepted
+explicit close kills its Terminal only after document acceptance.
 A failed split kills the newly started Terminal.  Then the next queued
 transaction starts."
   (let ((transaction
@@ -1334,6 +1335,10 @@ transaction starts."
             (herdr-app--kill-terminal
              (herdr-app-transport app)
              (plist-get transaction :terminal-address)))))
+        ('uncertain
+         (setf (herdr-app-last-error app) error)
+         (message "Herdr Pane %s outcome unknown: %s"
+                  (plist-get transaction :kind) error))
         ('failed
          (setf (herdr-app-last-error app) error)
          (when (eq (plist-get transaction :kind) 'split)
@@ -1427,18 +1432,21 @@ transaction writes the newest version."
           (setf
            (herdr-app-pane-transaction-active app)
            (plist-put
-            (plist-put
-             (plist-put transaction :pre-version version)
-             :phase 'awaiting-write)
+            (plist-put transaction :phase 'awaiting-write)
             :deadline
             (+ (float-time)
                herdr-app-pane-transaction-recovery-delay)))
-          (herdr-app--write-document
-           session
-           (plist-get transaction :machine)
-           (plist-get transaction :machine-id)
-           (plist-get transaction :document-name)
-           value version))))))
+          (let* ((active (herdr-app-pane-transaction-active app))
+                 (request (herdr-app--write-document
+                          session
+                          (plist-get transaction :machine)
+                          (plist-get transaction :machine-id)
+                          (plist-get transaction :document-name)
+                          value version)))
+            (when (eq active (herdr-app-pane-transaction-active app))
+              (setf (herdr-app-pane-transaction-active app)
+                    (plist-put active :write-token (plist-get request :write-token))))
+            request))))))
 
 (defun herdr-app--start-next-pane-transaction (app)
   "Start APP's next queued Pane transaction, if idle."
@@ -1487,6 +1495,11 @@ DATA is the Session payload."
   (let ((transaction
          (herdr-app-pane-transaction-active app)))
     (when (and transaction
+               ;; An older write may outlive its read-back and queue slot.
+               (or (not (plist-get data :write-token))
+                   (eql (plist-get data :write-token)
+                        (plist-get transaction :write-token)))
+               (not (plist-get data :loading))
                (herdr-app--pane-transaction-notification-p
                 transaction data))
       (pcase notification-type
@@ -1534,6 +1547,8 @@ DATA is the Session payload."
                  (and raw
                       (herdr-app--pane-transaction-present-p
                        transaction raw))))
+           ;; A notification read can confirm the mutation, but its absence
+           ;; cannot reject a pending CAS before the conflict reply arrives.
            (when (and slot (integerp version))
              (pcase (plist-get transaction :kind)
                ('split
@@ -1550,14 +1565,7 @@ DATA is the Session payload."
                                 (>= (plist-get transaction :retry-count)
                                     1))))
                   (herdr-app--pane-transaction-retry app))
-                 ((or (eq (plist-get transaction :phase)
-                          'awaiting-recovery)
-                      (and (eq (plist-get transaction :phase)
-                               'awaiting-write)
-                           (integerp
-                            (plist-get transaction :pre-version))
-                           (> version
-                              (plist-get transaction :pre-version))))
+                 ((eq (plist-get transaction :phase) 'awaiting-recovery)
                   (herdr-app--finish-pane-transaction
                    app 'failed
                    '("Split did not appear in the accepted document")))))
@@ -1575,14 +1583,7 @@ DATA is the Session payload."
                                 (>= (plist-get transaction :retry-count)
                                     1))))
                   (herdr-app--pane-transaction-retry app))
-                 ((or (eq (plist-get transaction :phase)
-                          'awaiting-recovery)
-                      (and (eq (plist-get transaction :phase)
-                               'awaiting-write)
-                           (integerp
-                            (plist-get transaction :pre-version))
-                           (> version
-                              (plist-get transaction :pre-version))))
+                 ((eq (plist-get transaction :phase) 'awaiting-recovery)
                   (herdr-app--finish-pane-transaction
                    app 'failed
                    '("Pane removal did not appear in the accepted document")))))))))))))
@@ -1593,38 +1594,32 @@ This is the only timeout path; it never resubmits a write on its own."
   (let ((transaction
          (herdr-app-pane-transaction-active app)))
     (when (and transaction
-               (not (plist-get transaction :recovery-in-flight))
                (numberp (plist-get transaction :deadline))
-               (<= (plist-get transaction :deadline)
-                   (float-time)))
+               (<= (plist-get transaction :deadline) (float-time)))
       (let* ((session (herdr-app-session app))
-             (slot
-              (herdr-app--pane-slot-for-machine-id
-               session
-               (plist-get transaction :machine-id))))
-        (when slot
-          (setf
-           (herdr-app-pane-transaction-active app)
-           (plist-put
-            (plist-put transaction :phase 'awaiting-recovery)
-            :recovery-in-flight t))
-          (condition-case err
-              (progn
-                (herdr-session-request-document-get
-                 session
-                 (herdr-session-app-document-machine slot)
-                 (herdr-session-app-document-name slot)
-                 t)
-                (setf
-                 (herdr-app-pane-transaction-active app)
-                 (plist-put
-                  (herdr-app-pane-transaction-active app)
-                  :deadline
-                  (+ (float-time)
-                     herdr-app-pane-transaction-recovery-delay))))
-            (error
-             (herdr-app--finish-pane-transaction
-              app 'failed err))))))))
+             (slot (herdr-app--pane-slot-for-machine-id
+                    session (plist-get transaction :machine-id))))
+        (cond
+         ((not slot)
+          (herdr-app--finish-pane-transaction app 'uncertain "Document slot unavailable"))
+         ((plist-get transaction :recovery-in-flight)
+          (let ((transport (herdr-app-transport app)))
+            (herdr-session-check-recovery-read
+             session (herdr-transport-frames-consumed transport)
+             (length (herdr-transport-receive-buffer transport)) slot))
+          (when (and (eq transaction (herdr-app-pane-transaction-active app))
+                     (not (herdr-session-app-document-read-ticket slot)))
+            (herdr-app--finish-pane-transaction
+             app 'uncertain
+             (or (herdr-session-app-document-last-error slot)
+                 "No document read available"))))
+         (t
+          (setf (herdr-app-pane-transaction-active app)
+                (plist-put (plist-put transaction :phase 'awaiting-recovery)
+                           :recovery-in-flight t))
+          (herdr-session-request-document-get
+           session (herdr-session-app-document-machine slot)
+           (herdr-session-app-document-name slot) t)))))))
 
 ;;;; Measured Pane layout write-back
 

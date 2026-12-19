@@ -845,7 +845,8 @@ form, NAME defaults to `herdr-app'."
    session 'session-document-state
    (append
     (herdr-session--document-state-data session slot)
-    (list :from-write from-write
+    (list :from-write (and from-write t)
+          :write-token (and (integerp from-write) from-write)
           :references
           (copy-tree
            (herdr-session-reconcile-documents session) t)))
@@ -859,7 +860,8 @@ form, NAME defaults to `herdr-app'."
    (append
     (herdr-session--document-state-data session slot)
     (list
-     :from-write from-write
+     :from-write (and from-write t)
+     :write-token (and (integerp from-write) from-write)
      :shared-model
      (copy-tree
       (herdr-session--document-shared-model session slot) t)
@@ -922,13 +924,13 @@ PREVIOUS-READ carries the timeout and remaining retries across a catch-up."
              (herdr-session--publish-document-state session slot))
            nil))))))
 
-(defun herdr-session-check-recovery-read (session &optional frames partial-size)
-  "Expire only the current local layout read in SESSION during recovery.
+(defun herdr-session-check-recovery-read (session &optional frames partial-size document)
+  "Expire the current read of DOCUMENT or the local layout in SESSION.
 FRAMES counts consumed frames.  Only growth of the same partial frame
 (PARTIAL-SIZE in bytes) renews the deadline, never unrelated complete frames.
 Each retry gets the request timeout.  A subsequent invalidation can
 start a new read even if all automatic retries were exhausted."
-  (let* ((slot (herdr-session-document session nil))
+  (let* ((slot (or document (herdr-session-document session nil)))
          (ticket (and slot (herdr-session-app-document-read-ticket slot)))
          (pending (herdr-session-pending-document-requests session))
          expired)
@@ -1133,9 +1135,10 @@ READ-ENTRY records the last invalidation known when the read began."
 
 (cl-defun herdr-session-document-set-result
     (session slot-or-machine result-or-name
-             &optional result context)
+             &optional result context write-token)
   "Apply a `doc.set' RESULT to SESSION.
 
+WRITE-TOKEN identifies the originating CAS when available.
 Accepted call shapes mirror `herdr-session-document-get-result'."
   (when (herdr-session-app-document-p slot-or-machine)
     (setq context (or context result)))
@@ -1170,12 +1173,12 @@ Accepted call shapes mirror `herdr-session-document-get-result'."
          (herdr-session-app-document-status selected-slot)
          'conflict)
         (herdr-session--publish-document-state
-         session selected-slot context)
+         session selected-slot context (or write-token t))
         (herdr-session--request-document-get
          session selected-slot t))
        (t
         (herdr-session--publish-document-state
-         session selected-slot context t))))
+         session selected-slot context (or write-token t)))))
     selected-slot))
 
 (defun herdr-session-request-document-get
@@ -1206,8 +1209,8 @@ a remote alias has changed owners, even if both CAS versions match."
           (or expected-version
               (herdr-session-app-document-version slot)))
          (request
-          (herdr-session-app-document-request-set
-           slot value version 15))
+          (plist-put (herdr-session-app-document-request-set slot value version 15)
+                     :write-token (cl-incf (herdr-session-next-document-request-token session))))
          (transport-request nil))
     (when (and (or expected-core-id (plist-get route :rebound))
                (not (and expected-core-id
@@ -1454,7 +1457,7 @@ Return non-nil when REPLY belonged to a Session document request."
             (if (eq kind 'doc-set)
                 (herdr-session-document-set-result
                  session slot
-                 (list (cons "error" error-object)))
+                 (list (cons "error" error-object)) nil nil (plist-get request :write-token))
               (if (herdr-session-machine-available-p
                    session
                    (herdr-session-app-document-machine slot))
@@ -1515,7 +1518,7 @@ Return non-nil when REPLY belonged to a Session document request."
                               slot)
                              'ready)
                          (herdr-session--publish-document-loaded
-                          session slot nil t)
+                          session slot nil (or (plist-get request :write-token) t))
                        (herdr-session--publish-document-state
                         session slot)))
                  (herdr-session--publish-document-state
